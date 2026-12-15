@@ -1,5 +1,12 @@
 const { Command } = require('commander');
 const dxtToPNG = require('./index.cjs');
+const {
+  FORMAT_ORDER,
+  inspectGttReference,
+  normalizeFormatName,
+  repackDxt,
+  repackGtt
+} = require('./encoder.cjs');
 const path = require('path');
 const fs = require('fs');
 const pkg = require('../package.json');
@@ -12,8 +19,15 @@ const EXAMPLES_TEXT = [
   '  npx ko-dxt-to-png "./**/*.dxt" -o output',
   '  npx ko-dxt-to-png "./**/*.dxt" -o "output/**/*.test.png"',
   '  npx ko-dxt-to-png "./**/*.dxt" -o "output/*.png"',
-  '  npx ko-dxt-to-png "./**/*.dxt" -o output -I'
+  '  npx ko-dxt-to-png "./**/*.dxt" -o output -I',
+  '  npx ko-dxt-to-png "./dtex/**/*.gtt" -o hd',
+  '  npx ko-dxt-to-png "./**/*.{dxt,gtt}" --repack output_4x -o output_dxt',
+  '  npx ko-dxt-to-png "./**/*.{dxt,gtt}" --repack output_4x -o output_dxt --min-format dxt3'
 ].join('\n');
+
+function isGttFile(filePath) {
+  return path.extname(filePath).toLowerCase() === '.gtt';
+}
 
 function hasGlobMagic(str) {
   return /[*?[\]{}]/.test(str);
@@ -279,7 +293,7 @@ function formatPngExtension(sourceExt, preserveCase) {
   return result;
 }
 
-function classifyOutput(outputOption, cwd) {
+function classifyOutput(outputOption, cwd, isRepack = false) {
   if (!outputOption) {
     return { mode: 'adjacent' };
   }
@@ -330,7 +344,12 @@ function classifyOutput(outputOption, cwd) {
     // Does not exist yet; determine by extension
   }
 
-  if (path.extname(resolved).toLowerCase() === '.png') {
+  const ext = path.extname(resolved).toLowerCase();
+  const isSingleFileExt = isRepack
+    ? (ext === '.dxt' || ext === '.gtt')
+    : ext === '.png';
+
+  if (isSingleFileExt) {
     return { mode: 'single-file', outputFile: resolved };
   }
 
@@ -351,20 +370,68 @@ function getSafeRelativeDir(inputDir, cwd, baseDir) {
   return '';
 }
 
-function resolveOutputPath(inputEntry, outputSpec, options, cwd) {
+function resolveOutputPath(inputEntry, outputSpec, options, cwd, textureIndex) {
+  const preserveCase = Boolean(options.preserveCase);
+  const inputDir = path.dirname(inputEntry.filePath);
+  const inputExt = path.extname(inputEntry.filePath);
+  const stem = path.basename(inputEntry.filePath, inputExt);
+  const hasIndex = textureIndex !== null && textureIndex !== undefined;
+  const effectiveStem = hasIndex ? `${stem}_${textureIndex}` : stem;
+
+  const defaultFileName = preserveCase
+    ? effectiveStem + formatPngExtension(inputExt, true)
+    : effectiveStem.toLowerCase() + '.png';
+
+  switch (outputSpec.mode) {
+    case 'adjacent':
+      return path.join(inputDir, defaultFileName);
+
+    case 'single-file': {
+      const dir = path.dirname(outputSpec.outputFile);
+      if (hasIndex) {
+        const ext = path.extname(outputSpec.outputFile);
+        const baseStem = path.basename(outputSpec.outputFile, ext);
+        const rawName = `${baseStem}_${textureIndex}${ext}`;
+        return path.join(dir, preserveCase ? rawName : rawName.toLowerCase());
+      }
+      const base = path.basename(outputSpec.outputFile);
+      return path.join(dir, preserveCase ? base : base.toLowerCase());
+    }
+
+    case 'directory': {
+      const relDir = getSafeRelativeDir(inputDir, cwd, inputEntry.baseDir);
+      return path.join(outputSpec.outputDir, relDir, defaultFileName);
+    }
+
+    case 'recursive-template': {
+      const relDir = getSafeRelativeDir(inputDir, cwd, inputEntry.baseDir);
+      const rawName = outputSpec.fileTemplate.replace(/\*/g, effectiveStem);
+      const fileName = preserveCase ? rawName : rawName.toLowerCase();
+      return path.join(outputSpec.outputRoot, relDir, outputSpec.extraDir, fileName);
+    }
+
+    case 'flat-template': {
+      const rawName = outputSpec.fileTemplate.replace(/\*/g, effectiveStem);
+      const fileName = preserveCase ? rawName : rawName.toLowerCase();
+      return path.join(outputSpec.outputDir, fileName);
+    }
+
+    default:
+      throw new Error(`Unsupported output mode: ${outputSpec.mode}`);
+  }
+}
+
+function resolveRepackOutputPath(inputEntry, outputSpec, options, cwd) {
   const preserveCase = Boolean(options.preserveCase);
   const inputDir = path.dirname(inputEntry.filePath);
   const inputExt = path.extname(inputEntry.filePath);
   const stem = path.basename(inputEntry.filePath, inputExt);
 
   const defaultFileName = preserveCase
-    ? stem + formatPngExtension(inputExt, true)
-    : stem.toLowerCase() + '.png';
+    ? stem + inputExt
+    : (stem + inputExt).toLowerCase();
 
   switch (outputSpec.mode) {
-    case 'adjacent':
-      return path.join(inputDir, defaultFileName);
-
     case 'single-file': {
       const dir = path.dirname(outputSpec.outputFile);
       const base = path.basename(outputSpec.outputFile);
@@ -394,14 +461,256 @@ function resolveOutputPath(inputEntry, outputSpec, options, cwd) {
   }
 }
 
+function createPngLookup(pngRootDir) {
+  const dirCache = new Map();
+  let rootIsFlat = null;
+
+  function loadDir(dirPath) {
+    if (dirCache.has(dirPath)) {
+      return dirCache.get(dirPath);
+    }
+
+    let entries;
+    try {
+      entries = fs.readdirSync(dirPath, { withFileTypes: true });
+    } catch (e) {
+      dirCache.set(dirPath, null);
+      return null;
+    }
+
+    const fileMap = new Map();
+    let hasSubdirs = false;
+    for (const entry of entries) {
+      if (entry.isDirectory()) {
+        hasSubdirs = true;
+      } else if (entry.isFile()) {
+        const lower = entry.name.toLowerCase();
+        if (lower.endsWith('.png') && !fileMap.has(lower)) {
+          fileMap.set(lower, path.join(dirPath, entry.name));
+        }
+      }
+    }
+
+    const record = { fileMap, hasSubdirs };
+    dirCache.set(dirPath, record);
+    return record;
+  }
+
+  function isRootFlat() {
+    if (rootIsFlat === null) {
+      const rootRecord = loadDir(pngRootDir);
+      rootIsFlat = Boolean(rootRecord && !rootRecord.hasSubdirs);
+    }
+    return rootIsFlat;
+  }
+
+  function resolveDirCaseInsensitive(relDir) {
+    const exact = relDir ? path.join(pngRootDir, relDir) : pngRootDir;
+    const exactRecord = loadDir(exact);
+    if (exactRecord) return exactRecord;
+    if (!relDir) return null;
+
+    const parts = relDir.split(/[\\/]+/).filter(Boolean);
+    let current = pngRootDir;
+
+    for (const part of parts) {
+      let entries;
+      try {
+        entries = fs.readdirSync(current, { withFileTypes: true });
+      } catch (e) {
+        return null;
+      }
+      const lowerPart = part.toLowerCase();
+      const match = entries.find(e => e.isDirectory() && e.name.toLowerCase() === lowerPart);
+      if (!match) return null;
+      current = path.join(current, match.name);
+    }
+
+    return loadDir(current);
+  }
+
+  return function findPng(relDir, expectedStem) {
+    const targetKey = expectedStem.toLowerCase() + '.png';
+    const record = resolveDirCaseInsensitive(relDir);
+
+    if (record && record.fileMap.has(targetKey)) {
+      return record.fileMap.get(targetKey);
+    }
+
+    if (!record && relDir && isRootFlat()) {
+      const rootRecord = loadDir(pngRootDir);
+      if (rootRecord && rootRecord.fileMap.has(targetKey)) {
+        return rootRecord.fileMap.get(targetKey);
+      }
+    }
+
+    return null;
+  };
+}
+
+async function runRepackMode(files, options, cwd) {
+  let minFormat = null;
+  if (options.minFormat) {
+    try {
+      minFormat = normalizeFormatName(options.minFormat);
+    } catch (err) {
+      console.error('Error: ' + err.message);
+      process.exitCode = 1;
+      return;
+    }
+  }
+
+  if (!options.output) {
+    console.error('Error: --repack requires an output path (-o) so original files are not overwritten.');
+    console.error('Example: npx ko-dxt-to-png "./**/*.{dxt,gtt}" --repack output_4x -o output_dxt');
+    process.exitCode = 1;
+    return;
+  }
+
+  const repackSource = path.resolve(cwd, options.repack);
+  let repackStat;
+  try {
+    repackStat = fs.statSync(repackSource);
+  } catch (e) {
+    console.error(`Error: Repack PNG source not found: ${options.repack}`);
+    process.exitCode = 1;
+    return;
+  }
+
+  const isSinglePng = repackStat.isFile();
+  if (isSinglePng) {
+    if (files.length > 1) {
+      console.error(`Error: Cannot use a single PNG file "${options.repack}" with ${files.length} reference files. Pass a PNG directory instead.`);
+      process.exitCode = 1;
+      return;
+    }
+    if (isGttFile(files[0].filePath)) {
+      console.error(`Error: Cannot repack .gtt file "${files[0].filePath}" from a single PNG file. Pass a directory containing <name>_0.png .. <name>_N.png.`);
+      process.exitCode = 1;
+      return;
+    }
+  } else if (!repackStat.isDirectory()) {
+    console.error(`Error: Invalid repack source: ${options.repack}`);
+    process.exitCode = 1;
+    return;
+  }
+
+  const outputSpec = classifyOutput(options.output, cwd, true);
+  if (outputSpec.mode === 'single-file' && files.length > 1) {
+    console.error(`Error: Cannot write ${files.length} files to a single output file "${options.output}".`);
+    console.error('Use an output directory (-o output_dxt), flat wildcard (-o "output_dxt/*.dxt"), or recursive wildcard (-o "output_dxt/**/*.dxt").');
+    process.exitCode = 1;
+    return;
+  }
+
+  const findPng = isSinglePng ? null : createPngLookup(repackSource);
+  let converted = 0;
+  let skipped = 0;
+  let failed = 0;
+  const total = files.length;
+
+  for (let idx = 0; idx < total; idx++) {
+    const entry = files[idx];
+    const progress = total > 1 ? `${Math.floor(((idx + 1) / total) * 100)}% | ` : '';
+    const outputPath = resolveRepackOutputPath(entry, outputSpec, options, cwd);
+    const exists = fs.existsSync(outputPath);
+
+    if (exists && !options.force) {
+      console.warn(`${progress}Warning: output file already exists, skipping: ${outputPath}`);
+      skipped++;
+      continue;
+    }
+
+    const inputDir = path.dirname(entry.filePath);
+    const inputExt = path.extname(entry.filePath);
+    const stem = path.basename(entry.filePath, inputExt);
+    const relDir = getSafeRelativeDir(inputDir, cwd, entry.baseDir);
+
+    if (isGttFile(entry.filePath)) {
+      let gttRef;
+      try {
+        gttRef = inspectGttReference(entry.filePath);
+      } catch (err) {
+        failed++;
+        console.error(`${progress}Error inspecting ${entry.filePath}: ${err.message || err}`);
+        continue;
+      }
+
+      const pngPaths = [];
+      const missingIndices = [];
+      for (let k = 0; k < gttRef.blocks.length; k++) {
+        const matchedPng = findPng(relDir, `${stem}_${k}`);
+        if (matchedPng) {
+          pngPaths.push(matchedPng);
+        } else {
+          missingIndices.push(k);
+        }
+      }
+
+      if (missingIndices.length > 0) {
+        const foundCount = gttRef.blocks.length - missingIndices.length;
+        console.warn(`${progress}Warning: missing PNG(s) for ${entry.filePath} (${foundCount}/${gttRef.blocks.length} found, missing indices: ${missingIndices.join(', ')}), skipping`);
+        skipped++;
+        continue;
+      }
+
+      try {
+        fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+        if (exists && options.force) {
+          fs.unlinkSync(outputPath);
+        }
+
+        const result = await repackGtt(entry.filePath, pngPaths, outputPath, { minFormat });
+        converted++;
+        console.log(`${progress}${JSON.stringify(result)}`);
+      } catch (err) {
+        failed++;
+        console.error(`${progress}Error repacking ${entry.filePath}: ${err.message || err}`);
+      }
+      continue;
+    }
+
+    const pngPath = isSinglePng ? repackSource : findPng(relDir, stem);
+    if (!pngPath) {
+      console.warn(`${progress}Warning: matching PNG not found for ${entry.filePath}, skipping`);
+      skipped++;
+      continue;
+    }
+
+    try {
+      fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+      if (exists && options.force) {
+        fs.unlinkSync(outputPath);
+      }
+
+      const result = await repackDxt(entry.filePath, pngPath, outputPath, { minFormat });
+      converted++;
+      console.log(`${progress}${JSON.stringify(result)}`);
+    } catch (err) {
+      failed++;
+      console.error(`${progress}Error repacking ${entry.filePath}: ${err.message || err}`);
+    }
+  }
+
+  if (total > 1) {
+    console.log(`Done: ${converted} repacked, ${skipped} skipped, ${failed} failed (total ${total}).`);
+  }
+
+  if (failed > 0) {
+    process.exitCode = 1;
+  }
+}
+
 async function runCli(argv = process.argv, cwd = process.cwd()) {
   const program = new Command();
 
   program
     .name('ko-dxt-to-png')
-    .description('Knight Online texture (.dxt) to PNG converter')
-    .argument('[files...]', 'input .dxt file(s) or glob pattern(s)')
+    .description('Knight Online texture (.dxt, .gtt) to PNG converter and repacker')
+    .argument('[files...]', 'input .dxt/.gtt file(s) or glob pattern(s)')
     .option('-o, --output <path>', 'output file, directory, or wildcard pattern (e.g. test.png, output, output/**/*.test.png, output/*.png)')
+    .option('--repack <pngPath>', 'repack reference .dxt/.gtt files using PNGs from a directory or single PNG file')
+    .option('--min-format <format>', `minimum target texture format when repacking (${FORMAT_ORDER.join(', ')})`)
     .option('-I, --preserve-case', 'preserve original filename/extension case (disables default lowercase)', false)
     .option('-f, --force', 'overwrite existing output files', false)
     .version(pkg.version)
@@ -416,6 +725,12 @@ async function runCli(argv = process.argv, cwd = process.cwd()) {
     console.error('Error: Please specify which file(s) or glob pattern(s) you want to convert.\n');
     console.error(EXAMPLES_TEXT);
     console.error('\nRun "npx ko-dxt-to-png --help" for more information.');
+    process.exitCode = 1;
+    return;
+  }
+
+  if (options.minFormat && !options.repack) {
+    console.error('Error: --min-format can only be used together with --repack.');
     process.exitCode = 1;
     return;
   }
@@ -436,6 +751,11 @@ async function runCli(argv = process.argv, cwd = process.cwd()) {
     return;
   }
 
+  if (options.repack) {
+    await runRepackMode(files, options, cwd);
+    return;
+  }
+
   const outputSpec = classifyOutput(options.output, cwd);
 
   if (outputSpec.mode === 'single-file' && files.length > 1) {
@@ -452,9 +772,55 @@ async function runCli(argv = process.argv, cwd = process.cwd()) {
 
   for (let idx = 0; idx < total; idx++) {
     const entry = files[idx];
-    const outputPath = resolveOutputPath(entry, outputSpec, options, cwd);
     const progress = total > 1 ? `${Math.floor(((idx + 1) / total) * 100)}% | ` : '';
 
+    if (isGttFile(entry.filePath)) {
+      let gttData;
+      try {
+        gttData = await dxtToPNG.readGtt(entry.filePath);
+      } catch (err) {
+        failed++;
+        console.error(`${progress}Error reading ${entry.filePath}: ${err.message || err}`);
+        continue;
+      }
+
+      for (const block of gttData.blocks) {
+        const outputPath = resolveOutputPath(entry, outputSpec, options, cwd, block.index);
+        const exists = fs.existsSync(outputPath);
+
+        if (exists && !options.force) {
+          console.warn(`${progress}Warning: output file already exists, skipping: ${outputPath}`);
+          skipped++;
+          continue;
+        }
+
+        try {
+          fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+          if (exists && options.force) {
+            fs.unlinkSync(outputPath);
+          }
+
+          const decoded = dxtToPNG.decodeNtfBlock(gttData.buffer, block.ntfOffset, block.endOffset);
+          const writtenPath = await dxtToPNG.writePng(decoded.data, decoded.width, decoded.height, outputPath);
+          converted++;
+          console.log(`${progress}${JSON.stringify({
+            file: entry.filePath,
+            index: block.index,
+            name: '',
+            format: decoded.format,
+            width: decoded.width,
+            height: decoded.height,
+            output: writtenPath
+          })}`);
+        } catch (err) {
+          failed++;
+          console.error(`${progress}Error converting ${entry.filePath} [#${block.index}]: ${err.message || err}`);
+        }
+      }
+      continue;
+    }
+
+    const outputPath = resolveOutputPath(entry, outputSpec, options, cwd);
     const exists = fs.existsSync(outputPath);
     if (exists && !options.force) {
       console.warn(`${progress}Warning: output file already exists, skipping: ${outputPath}`);
@@ -477,8 +843,9 @@ async function runCli(argv = process.argv, cwd = process.cwd()) {
     }
   }
 
-  if (total > 1) {
-    console.log(`Done: ${converted} converted, ${skipped} skipped, ${failed} failed (total ${total}).`);
+  const totalOutputs = converted + skipped + failed;
+  if (total > 1 || totalOutputs > 1) {
+    console.log(`Done: ${converted} converted, ${skipped} skipped, ${failed} failed (total ${totalOutputs}).`);
   }
 
   if (failed > 0) {
@@ -492,8 +859,10 @@ module.exports = {
   expandGlob,
   formatPngExtension,
   globToRegExp,
+  isGttFile,
   resolveInputs,
   resolveOutputPath,
+  resolveRepackOutputPath,
   runCli,
   splitGlobPattern
 };

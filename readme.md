@@ -1,6 +1,6 @@
 # Knight Online DXT to PNG Converter
 
-This application converts Knight Online texture files (`.dxt`) to modern `.png` files.
+This application converts Knight Online texture files (`.dxt` and multi-texture `.gtt` terrain packs) to `.png`, and can repack edited or upscaled `.png` files back into Knight Online `.dxt`/`.gtt` textures using the original files as references.
 
 ![](doc/a1r5g5b5.png)
 
@@ -9,9 +9,9 @@ This application converts Knight Online texture files (`.dxt`) to modern `.png` 
 - Install Node.js
 - Optional global install: `npm i ko-dxt-to-png -g`
 
-## Usage
+## Usage (DXT / GTT -> PNG)
 
-Convert a single file (outputs `file.png` next to `file.dxt`):
+Convert a single `.dxt` file (outputs `file.png` next to `file.dxt`):
 
 ```sh
 npx ko-dxt-to-png file.dxt
@@ -47,9 +47,48 @@ Flatten all matched files into a single output directory (`./output/<name>.png`,
 npx ko-dxt-to-png "./**/*.dxt" -o "output/*.png"
 ```
 
+### `.gtt` Terrain Texture Packs
+
+`.gtt` files contain multiple NTF/DXT textures packed sequentially (typically 8 tiles). Each embedded texture is detected dynamically by scanning `NTF` headers and exported in order as `<name>_<index>.png` (0-indexed, including duplicate blocks):
+
+```sh
+npx ko-dxt-to-png "./dtex/**/*.gtt" -o hd
+# -> hd/dtex/04el_ground_01_0_0.png .. hd/dtex/04el_ground_01_0_7.png
+```
+
+You can also convert both `.dxt` and `.gtt` in a single command:
+
+```sh
+npx ko-dxt-to-png "./**/*.{dxt,gtt}" -o output
+```
+
+## Repacking (PNG -> DXT / GTT)
+
+Use `--repack <png-path>` with the original `.dxt`/`.gtt` files as references to rebuild textures from edited or upscaled PNGs (for example after 4× upscaling `output` into `output_4x`). Outputs are always written as unencrypted NTF v3 (`NTF\x03`) with mipmaps and 16-bit fallback chains matching Knight Online's format; files without a matching PNG are skipped with a warning.
+
+```sh
+# 1. Export original textures
+npx ko-dxt-to-png "./**/*.{dxt,gtt}" -o output
+
+# 2. Upscale/edit PNGs into output_4x, then repack using original files as reference
+npx ko-dxt-to-png "./**/*.{dxt,gtt}" --repack output_4x -o output_dxt
+
+# Upgrade lower-quality formats (e.g. DXT1 -> DXT3) without downgrading higher formats
+npx ko-dxt-to-png "./**/*.{dxt,gtt}" --repack output_4x -o output_dxt --min-format dxt3
+
+# Repack a single .dxt from a single .png
+npx ko-dxt-to-png file.dxt --repack file_4x.png -o file_4x.dxt
+```
+
+`--min-format` quality order: `dxt1` < `dxt3` < `dxt5` < `a1r5g5b5` < `a4r4g4b4` < `x8r8g8b8` < `a8r8g8b8`.
+
+> Note: Always wrap glob patterns (`./**/*.dxt`, `output/*.png`, etc.) in quotes in Bash/Zsh/Git Bash so the shell does not expand them before passing them to `ko-dxt-to-png`.
+
 ## Options
 
 - `-o, --output <path>`: Output file, directory, or wildcard pattern (`test.png`, `output`, `output/**/*.test.png`, `output/*.png`).
+- `--repack <pngPath>`: Repack reference `.dxt`/`.gtt` files using PNGs from a directory or single PNG file.
+- `--min-format <format>`: Minimum target texture format when repacking (`dxt1`, `dxt3`, `dxt5`, `a1r5g5b5`, `a4r4g4b4`, `x8r8g8b8`, `a8r8g8b8`).
 - `-I, --preserve-case`: Disable default lowercase filenames/extensions and preserve original casing (e.g. `TestFile.DXT` -> `TestFile.PNG` instead of `testfile.png`). Directory casing is always preserved.
 - `-f, --force`: Overwrite existing output files instead of warning and skipping.
 - `-V, --version`: Show version number.
