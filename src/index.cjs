@@ -2,22 +2,42 @@ const dxt = require('dxt-js');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { PassThrough } = require('stream');
 const { PNG } = require('pngjs');
 const { decryptTextureData, topLevelSize } = require('./decryption.cjs');
 const {
+  DEFAULT_QUALITY,
   FORMAT_ORDER,
+  QUALITY_LEVELS,
   encodeNtfBlock,
   encodeTga,
   inspectDxtReference,
   inspectGttReference,
   repackDxt,
+  repackDxtToBuffer,
+  repackDxtToFile,
+  repackDxtToStream,
   repackGtt,
+  repackGttToBuffer,
+  repackGttToFile,
+  repackGttToStream,
   resolveTargetFormat
 } = require('./encoder.cjs');
 
 const TGA = require('tga');
 const tgaSignature = 'TRUEVISION-XFILE.';
 const NTF_SIGNATURE = Buffer.from('NTF');
+
+async function toInputBuffer(input) {
+  if (Buffer.isBuffer(input)) return input;
+  if (input instanceof Uint8Array) {
+    return Buffer.from(input.buffer, input.byteOffset, input.byteLength);
+  }
+  if (typeof input === 'string') {
+    return fs.promises.readFile(input);
+  }
+  throw new TypeError('Input must be a file path (string) or Buffer');
+}
 
 function isSupportedTypeData(typeData) {
   const fourCC = typeData.subarray(0, 4).toString('ascii');
@@ -174,39 +194,195 @@ function findNtfBlocks(buffer) {
   return blocks;
 }
 
+function createPngStream(rgba, width, height) {
+  let started = false;
+  const output = new PassThrough();
+  const originalRead = output._read.bind(output);
+
+  output._read = function (size) {
+    if (!started) {
+      started = true;
+      const png = new PNG({ width, height });
+      png.data = rgba;
+      const packed = png.pack();
+      packed.on('error', err => output.destroy(err));
+      packed.pipe(output);
+    }
+    return originalRead(size);
+  };
+
+  return output;
+}
+
+function encodePngBuffer(rgba, width, height) {
+  const png = new PNG({ width, height });
+  png.data = rgba;
+  return PNG.sync.write(png);
+}
+
 function writePng(rgba, width, height, outputLocation) {
   return new Promise((resolve, reject) => {
-    const png = new PNG({ width, height });
-    png.data = rgba;
     const resolvedOutput = path.resolve(outputLocation);
+    fs.mkdirSync(path.dirname(resolvedOutput), { recursive: true });
 
-    png.pack()
+    createPngStream(rgba, width, height)
       .pipe(fs.createWriteStream(resolvedOutput))
       .on('error', reject)
       .on('finish', () => resolve(resolvedOutput));
   });
 }
 
-function readGtt(file) {
-  return new Promise((resolve, reject) => {
-    fs.readFile(file, (err, buffer) => {
-      if (err) return reject(err);
+async function decodeDxt(input) {
+  const buffer = await toInputBuffer(input);
+  const fileMeta = typeof input === 'string' ? { file: input } : {};
 
-      const blocks = findNtfBlocks(buffer);
-      if (blocks.length === 0) {
-        return reject(new Error('No valid NTF textures found in GTT file: ' + file));
+  if (
+    buffer.length >= tgaSignature.length + 1 &&
+    buffer.subarray(buffer.length - tgaSignature.length - 1, buffer.length - 1).toString() === tgaSignature
+  ) {
+    const tga = new TGA(buffer);
+    return {
+      ...fileMeta,
+      name: '',
+      format: 'tga',
+      width: tga.width,
+      height: tga.height,
+      data: Buffer.from(tga.pixels)
+    };
+  }
+
+  let offset = 0;
+  const nameLength = buffer.readInt32LE(offset);
+  offset += 4;
+
+  if (nameLength < 0 || nameLength > 200) {
+    throw new Error('name cannot be longer than 200, probably this file is invalid, len: ' + nameLength);
+  }
+
+  const name = buffer.subarray(offset, offset + nameLength).toString();
+  offset += nameLength;
+
+  const decoded = decodeNtfBlock(buffer, offset, buffer.length);
+  return {
+    ...fileMeta,
+    name,
+    format: decoded.format,
+    width: decoded.width,
+    height: decoded.height,
+    data: decoded.data
+  };
+}
+
+async function dxtToPngBuffer(input) {
+  const { data, ...meta } = await decodeDxt(input);
+  return {
+    ...meta,
+    buffer: encodePngBuffer(data, meta.width, meta.height)
+  };
+}
+
+async function dxtToPngStream(input) {
+  const { data, ...meta } = await decodeDxt(input);
+  return {
+    ...meta,
+    stream: createPngStream(data, meta.width, meta.height)
+  };
+}
+
+async function dxtToPngFile(input, outputLocation) {
+  const { data, ...meta } = await decodeDxt(input);
+
+  let targetOutput;
+  if (outputLocation) {
+    targetOutput = path.resolve(outputLocation);
+  } else {
+    const baseName = typeof input === 'string' ? path.basename(input, path.extname(input)) : 'texture';
+    targetOutput = path.resolve(os.tmpdir(), `${baseName}_${Date.now()}_${(Math.random() * 1000) >>> 0}.png`);
+  }
+
+  const writtenPath = await writePng(data, meta.width, meta.height, targetOutput);
+  return {
+    ...meta,
+    output: writtenPath
+  };
+}
+
+async function readGtt(input) {
+  const buffer = await toInputBuffer(input);
+  const blocks = findNtfBlocks(buffer);
+
+  if (blocks.length === 0) {
+    const label = typeof input === 'string' ? input : '<Buffer>';
+    throw new Error('No valid NTF textures found in GTT file: ' + label);
+  }
+
+  return { buffer, blocks };
+}
+
+function selectGttBlocks(blocks, options = {}) {
+  if (options && typeof options.index === 'number') {
+    const found = blocks.find(b => b.index === options.index);
+    if (!found) {
+      throw new RangeError(`GTT texture index ${options.index} out of range (0..${blocks.length - 1})`);
+    }
+    return [found];
+  }
+
+  if (options && Array.isArray(options.indices)) {
+    return options.indices.map(idx => {
+      const found = blocks.find(b => b.index === idx);
+      if (!found) {
+        throw new RangeError(`GTT texture index ${idx} out of range (0..${blocks.length - 1})`);
       }
-
-      resolve({ buffer, blocks });
+      return found;
     });
+  }
+
+  return blocks;
+}
+
+async function decodeGtt(input, options = {}) {
+  const { buffer, blocks } = await readGtt(input);
+  const selected = selectGttBlocks(blocks, options);
+  const fileMeta = typeof input === 'string' ? { file: input } : {};
+
+  return selected.map(block => {
+    const decoded = decodeNtfBlock(buffer, block.ntfOffset, block.endOffset);
+    return {
+      ...fileMeta,
+      index: block.index,
+      name: '',
+      format: decoded.format,
+      width: decoded.width,
+      height: decoded.height,
+      data: decoded.data
+    };
   });
 }
 
-async function gttToPng(file, outputLocationOrResolver) {
-  const { buffer, blocks } = await readGtt(file);
+async function gttToPngBuffer(input, options = {}) {
+  const decodedList = await decodeGtt(input, options);
+  return decodedList.map(({ data, ...meta }) => ({
+    ...meta,
+    buffer: encodePngBuffer(data, meta.width, meta.height)
+  }));
+}
+
+async function gttToPngStream(input, options = {}) {
+  const decodedList = await decodeGtt(input, options);
+  return decodedList.map(({ data, ...meta }) => ({
+    ...meta,
+    stream: createPngStream(data, meta.width, meta.height)
+  }));
+}
+
+async function gttToPngFile(input, outputLocationOrResolver, options = {}) {
+  const { buffer, blocks } = await readGtt(input);
+  const selected = selectGttBlocks(blocks, options);
+  const fileMeta = typeof input === 'string' ? { file: input } : {};
   const results = [];
 
-  for (const block of blocks) {
+  for (const block of selected) {
     let targetOutput;
 
     if (typeof outputLocationOrResolver === 'function') {
@@ -217,7 +393,7 @@ async function gttToPng(file, outputLocationOrResolver) {
       const stem = path.basename(outputLocationOrResolver, ext);
       targetOutput = path.join(path.dirname(outputLocationOrResolver), `${stem}_${block.index}${ext}`);
     } else {
-      const base = path.basename(file, path.extname(file));
+      const base = typeof input === 'string' ? path.basename(input, path.extname(input)) : 'gtt';
       targetOutput = path.resolve(os.tmpdir(), `${base}_${block.index}_${Date.now()}_${(Math.random() * 1000) >>> 0}.png`);
     }
 
@@ -225,7 +401,7 @@ async function gttToPng(file, outputLocationOrResolver) {
     const writtenPath = await writePng(decoded.data, decoded.width, decoded.height, targetOutput);
 
     results.push({
-      file,
+      ...fileMeta,
       index: block.index,
       name: '',
       format: decoded.format,
@@ -238,71 +414,47 @@ async function gttToPng(file, outputLocationOrResolver) {
   return results;
 }
 
-function dxtToPng(file, outputLocation) {
-  return new Promise((resolve, reject) => {
-    fs.readFile(file, (err, buffer) => {
-      if (err) return reject(err);
+// Default export remains callable for backwards compatibility while exposing all named APIs
+const api = dxtToPngFile;
 
-      if (buffer.subarray(buffer.length - tgaSignature.length - 1, buffer.length - 1).toString() == tgaSignature) {
-        const tga = new TGA(buffer);
-        writePng(Buffer.from(tga.pixels), tga.width, tga.height, outputLocation)
-          .then(() => {
-            resolve({ file, name: '', format: 'tga', width: tga.width, height: tga.height });
-          })
-          .catch(reject);
-        return;
-      }
+// Primary DXT -> PNG APIs
+api.dxtToPngFile = dxtToPngFile;
+api.dxtToPngBuffer = dxtToPngBuffer;
+api.dxtToPngStream = dxtToPngStream;
+api.dxtToPng = dxtToPngFile; // backwards-compatible alias
+api.decodeDxt = decodeDxt;
 
-      let offset = 0;
-      const nameLength = buffer.readInt32LE(offset);
-      offset += 4;
+// Primary GTT -> PNG APIs
+api.gttToPngFile = gttToPngFile;
+api.gttToPngBuffer = gttToPngBuffer;
+api.gttToPngStream = gttToPngStream;
+api.gttToPng = gttToPngFile; // backwards-compatible alias
+api.decodeGtt = decodeGtt;
 
-      if (nameLength < 0 || nameLength > 200) {
-        return reject(new Error('name cannot be longer than 200, probably this file is invalid, len: ' + nameLength));
-      }
+// Repack PNG -> DXT / GTT APIs
+api.repackDxtToFile = repackDxtToFile;
+api.repackDxtToBuffer = repackDxtToBuffer;
+api.repackDxtToStream = repackDxtToStream;
+api.repackDxt = repackDxt;
+api.repackGttToFile = repackGttToFile;
+api.repackGttToBuffer = repackGttToBuffer;
+api.repackGttToStream = repackGttToStream;
+api.repackGtt = repackGtt;
 
-      const name = buffer.subarray(offset, offset + nameLength).toString();
-      offset += nameLength;
+// Low-level utilities & constants
+api.DEFAULT_QUALITY = DEFAULT_QUALITY;
+api.FORMAT_ORDER = FORMAT_ORDER;
+api.QUALITY_LEVELS = QUALITY_LEVELS;
+api.createPngStream = createPngStream;
+api.decodeNtfBlock = decodeNtfBlock;
+api.encodeNtfBlock = encodeNtfBlock;
+api.encodePngBuffer = encodePngBuffer;
+api.encodeTga = encodeTga;
+api.findNtfBlocks = findNtfBlocks;
+api.inspectDxtReference = inspectDxtReference;
+api.inspectGttReference = inspectGttReference;
+api.readGtt = readGtt;
+api.resolveTargetFormat = resolveTargetFormat;
+api.writePng = writePng;
 
-      let decoded;
-      try {
-        decoded = decodeNtfBlock(buffer, offset, buffer.length);
-      } catch (error) {
-        return reject(error);
-      }
-
-      const targetOutput = outputLocation
-        ? path.resolve(outputLocation)
-        : path.resolve(os.tmpdir(), path.basename(file, '.dxt') + '_' + Date.now() + '_' + ((Math.random() * 1000) >>> 0) + '.png');
-
-      writePng(decoded.data, decoded.width, decoded.height, targetOutput)
-        .then(writtenPath => {
-          resolve({
-            file,
-            name,
-            format: decoded.format,
-            width: decoded.width,
-            height: decoded.height,
-            output: writtenPath
-          });
-        })
-        .catch(reject);
-    });
-  });
-}
-
-dxtToPng.FORMAT_ORDER = FORMAT_ORDER;
-dxtToPng.decodeNtfBlock = decodeNtfBlock;
-dxtToPng.encodeNtfBlock = encodeNtfBlock;
-dxtToPng.encodeTga = encodeTga;
-dxtToPng.findNtfBlocks = findNtfBlocks;
-dxtToPng.gttToPng = gttToPng;
-dxtToPng.inspectDxtReference = inspectDxtReference;
-dxtToPng.inspectGttReference = inspectGttReference;
-dxtToPng.readGtt = readGtt;
-dxtToPng.repackDxt = repackDxt;
-dxtToPng.repackGtt = repackGtt;
-dxtToPng.resolveTargetFormat = resolveTargetFormat;
-dxtToPng.writePng = writePng;
-
-module.exports = dxtToPng;
+module.exports = api;

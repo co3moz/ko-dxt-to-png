@@ -2,6 +2,7 @@ const crypto = require('crypto');
 const dxt = require('dxt-js');
 const fs = require('fs');
 const path = require('path');
+const { Readable } = require('stream');
 const { PNG } = require('pngjs');
 const { topLevelSize } = require('./decryption.cjs');
 
@@ -309,8 +310,19 @@ function encodeTga(rgba, width, height) {
   return Buffer.concat([header, pixels, footer]);
 }
 
-function readPng(filePath) {
-  const buf = fs.readFileSync(filePath);
+function readInputBytesSync(input, label) {
+  if (Buffer.isBuffer(input)) return input;
+  if (input instanceof Uint8Array) {
+    return Buffer.from(input.buffer, input.byteOffset, input.byteLength);
+  }
+  if (typeof input === 'string') {
+    return fs.readFileSync(input);
+  }
+  throw new TypeError(`${label || 'Input'} must be a file path (string) or Buffer`);
+}
+
+function readPng(input) {
+  const buf = readInputBytesSync(input, 'PNG input');
   const parsed = PNG.sync.read(buf);
   return {
     width: parsed.width,
@@ -319,8 +331,9 @@ function readPng(filePath) {
   };
 }
 
-function inspectDxtReference(filePath) {
-  const buffer = fs.readFileSync(filePath);
+function inspectDxtReference(input) {
+  const buffer = readInputBytesSync(input, 'DXT reference');
+  const label = typeof input === 'string' ? input : '<Buffer>';
 
   if (
     buffer.length >= TGA_SIGNATURE.length + 1 &&
@@ -336,19 +349,19 @@ function inspectDxtReference(filePath) {
   }
 
   if (buffer.length < 24) {
-    throw new Error(`Invalid DXT reference file (too small): ${filePath}`);
+    throw new Error(`Invalid DXT reference file (too small): ${label}`);
   }
 
   const nameLength = buffer.readInt32LE(0);
   if (nameLength < 0 || nameLength > 200 || 4 + nameLength + 20 > buffer.length) {
-    throw new Error(`Invalid DXT reference header (nameLength=${nameLength}): ${filePath}`);
+    throw new Error(`Invalid DXT reference header (nameLength=${nameLength}): ${label}`);
   }
 
   const nameBytes = Buffer.from(buffer.subarray(4, 4 + nameLength));
   const ntfOffset = 4 + nameLength;
 
   if (!buffer.subarray(ntfOffset, ntfOffset + 3).equals(NTF_SIGNATURE)) {
-    throw new Error(`Invalid NTF signature in reference file: ${filePath}`);
+    throw new Error(`Invalid NTF signature in reference file: ${label}`);
   }
 
   const version = buffer.readUInt8(ntfOffset + 3);
@@ -359,7 +372,7 @@ function inspectDxtReference(filePath) {
   const format = D3D_TO_FORMAT[d3dFormat];
 
   if (!format) {
-    throw new Error(`Unsupported D3D format (${d3dFormat}) in reference file: ${filePath}`);
+    throw new Error(`Unsupported D3D format (${d3dFormat}) in reference file: ${label}`);
   }
 
   return {
@@ -378,8 +391,9 @@ function isSupportedD3dFormat(d3dFormat) {
   return Object.prototype.hasOwnProperty.call(D3D_TO_FORMAT, d3dFormat);
 }
 
-function inspectGttReference(filePath) {
-  const buffer = fs.readFileSync(filePath);
+function inspectGttReference(input) {
+  const buffer = readInputBytesSync(input, 'GTT reference');
+  const label = typeof input === 'string' ? input : '<Buffer>';
   const blocks = [];
   let searchFrom = 0;
 
@@ -419,15 +433,15 @@ function inspectGttReference(filePath) {
   }
 
   if (blocks.length === 0) {
-    throw new Error(`No valid NTF textures found in GTT reference file: ${filePath}`);
+    throw new Error(`No valid NTF textures found in GTT reference file: ${label}`);
   }
 
   return { kind: 'gtt', blocks };
 }
 
-async function repackDxt(referenceFile, pngFile, outputFile, options = {}) {
-  const ref = inspectDxtReference(referenceFile);
-  const png = readPng(pngFile);
+async function repackDxtToBuffer(referenceInput, pngInput, options = {}) {
+  const ref = inspectDxtReference(referenceInput);
+  const png = readPng(pngInput);
   const quality = normalizeQuality(options.quality);
 
   let outBuffer;
@@ -449,13 +463,7 @@ async function repackDxt(referenceFile, pngFile, outputFile, options = {}) {
     });
   }
 
-  const resolvedOutput = path.resolve(outputFile);
-  fs.mkdirSync(path.dirname(resolvedOutput), { recursive: true });
-  await fs.promises.writeFile(resolvedOutput, outBuffer);
-
-  return {
-    reference: referenceFile,
-    png: pngFile,
+  const meta = {
     originalFormat: ref.format,
     format: targetFormat,
     quality,
@@ -463,16 +471,42 @@ async function repackDxt(referenceFile, pngFile, outputFile, options = {}) {
     width: png.width,
     height: png.height,
     mipMap: ref.mipMap,
+    buffer: outBuffer
+  };
+
+  if (typeof referenceInput === 'string') meta.reference = referenceInput;
+  if (typeof pngInput === 'string') meta.png = pngInput;
+
+  return meta;
+}
+
+async function repackDxtToStream(referenceInput, pngInput, options = {}) {
+  const { buffer, ...meta } = await repackDxtToBuffer(referenceInput, pngInput, options);
+  return {
+    ...meta,
+    stream: Readable.from([buffer])
+  };
+}
+
+async function repackDxtToFile(referenceInput, pngInput, outputFile, options = {}) {
+  const { buffer, ...meta } = await repackDxtToBuffer(referenceInput, pngInput, options);
+  const resolvedOutput = path.resolve(outputFile);
+  fs.mkdirSync(path.dirname(resolvedOutput), { recursive: true });
+  await fs.promises.writeFile(resolvedOutput, buffer);
+
+  return {
+    ...meta,
     output: resolvedOutput
   };
 }
 
-async function repackGtt(referenceFile, pngFiles, outputFile, options = {}) {
-  const ref = inspectGttReference(referenceFile);
+async function repackGttToBuffer(referenceInput, pngInputs, options = {}) {
+  const ref = inspectGttReference(referenceInput);
   const quality = normalizeQuality(options.quality);
+  const refLabel = typeof referenceInput === 'string' ? referenceInput : '<Buffer>';
 
-  if (pngFiles.length !== ref.blocks.length) {
-    throw new Error(`Expected ${ref.blocks.length} PNG files for GTT "${referenceFile}", received ${pngFiles.length}`);
+  if (!Array.isArray(pngInputs) || pngInputs.length !== ref.blocks.length) {
+    throw new Error(`Expected ${ref.blocks.length} PNG inputs for GTT "${refLabel}", received ${Array.isArray(pngInputs) ? pngInputs.length : 0}`);
   }
 
   const encodedBlocks = [];
@@ -481,11 +515,11 @@ async function repackGtt(referenceFile, pngFiles, outputFile, options = {}) {
 
   for (let i = 0; i < ref.blocks.length; i++) {
     const blockRef = ref.blocks[i];
-    const pngFile = pngFiles[i];
+    const pngInput = pngInputs[i];
     const targetFormat = resolveTargetFormat(blockRef.format, options.minFormat, options.maxFormat);
 
     // Deduplicate byte-identical PNG blocks inside the same .gtt to skip redundant compression
-    const pngBytes = fs.readFileSync(pngFile);
+    const pngBytes = readInputBytesSync(pngInput, `PNG input [${i}]`);
     const pngHash = crypto.createHash('sha1').update(pngBytes).digest('hex');
     const cacheKey = `${pngHash}|${targetFormat}|${blockRef.mipMap}|${quality}`;
 
@@ -508,7 +542,6 @@ async function repackGtt(referenceFile, pngFiles, outputFile, options = {}) {
     encodedBlocks.push(cached.encoded);
     blockSummaries.push({
       index: i,
-      png: pngFile,
       originalFormat: blockRef.format,
       format: targetFormat,
       width: cached.width,
@@ -517,21 +550,43 @@ async function repackGtt(referenceFile, pngFiles, outputFile, options = {}) {
   }
 
   const outBuffer = Buffer.concat(encodedBlocks);
-  const resolvedOutput = path.resolve(outputFile);
-  fs.mkdirSync(path.dirname(resolvedOutput), { recursive: true });
-  await fs.promises.writeFile(resolvedOutput, outBuffer);
-
-  return {
-    reference: referenceFile,
+  const meta = {
     blocks: blockSummaries.length,
     version: NTF_VERSION_PLAIN,
     format: blockSummaries[0] ? blockSummaries[0].format : 'unknown',
     quality,
     width: blockSummaries[0] ? blockSummaries[0].width : 0,
     height: blockSummaries[0] ? blockSummaries[0].height : 0,
+    buffer: outBuffer
+  };
+
+  if (typeof referenceInput === 'string') meta.reference = referenceInput;
+
+  return meta;
+}
+
+async function repackGttToStream(referenceInput, pngInputs, options = {}) {
+  const { buffer, ...meta } = await repackGttToBuffer(referenceInput, pngInputs, options);
+  return {
+    ...meta,
+    stream: Readable.from([buffer])
+  };
+}
+
+async function repackGttToFile(referenceInput, pngInputs, outputFile, options = {}) {
+  const { buffer, ...meta } = await repackGttToBuffer(referenceInput, pngInputs, options);
+  const resolvedOutput = path.resolve(outputFile);
+  fs.mkdirSync(path.dirname(resolvedOutput), { recursive: true });
+  await fs.promises.writeFile(resolvedOutput, buffer);
+
+  return {
+    ...meta,
     output: resolvedOutput
   };
 }
+
+const repackDxt = repackDxtToFile;
+const repackGtt = repackGttToFile;
 
 module.exports = {
   D3D_TO_FORMAT,
@@ -552,7 +607,13 @@ module.exports = {
   normalizeQuality,
   readPng,
   repackDxt,
+  repackDxtToBuffer,
+  repackDxtToFile,
+  repackDxtToStream,
   repackGtt,
+  repackGttToBuffer,
+  repackGttToFile,
+  repackGttToStream,
   resolveTargetFormat,
   validateFormatBounds
 };

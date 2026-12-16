@@ -45,7 +45,28 @@ function copyFixture(src, dest) {
   fs.copyFileSync(src, dest);
 }
 
-function runAllTests() {
+function collectStream(stream) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    stream.on('data', chunk => chunks.push(chunk));
+    stream.on('error', reject);
+    stream.on('end', () => resolve(Buffer.concat(chunks)));
+  });
+}
+
+function assertValidPngBuffer(buf, expectedWidth, expectedHeight) {
+  assert.ok(Buffer.isBuffer(buf), 'Expected PNG Buffer');
+  assert.ok(buf.length > 24, 'Expected non-empty PNG Buffer');
+  assert.ok(buf.subarray(0, 8).equals(PNG_SIGNATURE), 'Invalid PNG signature in Buffer');
+  if (expectedWidth !== undefined) {
+    assert.strictEqual(buf.readUInt32BE(16), expectedWidth);
+  }
+  if (expectedHeight !== undefined) {
+    assert.strictEqual(buf.readUInt32BE(20), expectedHeight);
+  }
+}
+
+async function runAllTests() {
   // 1. Convert all fixture textures in test/ to test/results
   {
     const resultsDir = path.join(__dirname, 'results');
@@ -601,16 +622,124 @@ function runAllTests() {
 
       console.log('PASS: --quality (fast/normal/high) and --thread (1/4/auto) verified');
     }
+
+    // 21. Programmatic DXT APIs: dxtToPngFile, dxtToPngBuffer, dxtToPngStream (from path and Buffer)
+    {
+      const {
+        dxtToPngFile,
+        dxtToPngBuffer,
+        dxtToPngStream,
+        repackDxtToBuffer,
+        repackDxtToStream
+      } = dxtToPng;
+
+      const dxtBuf = fs.readFileSync(SAMPLE_DXT_2); // dxt1.dxt (256x256)
+
+      // dxtToPngBuffer from path & in-memory Buffer
+      const fromPath = await dxtToPngBuffer(SAMPLE_DXT_2);
+      const fromMem = await dxtToPngBuffer(dxtBuf);
+      assertValidPngBuffer(fromPath.buffer, 256, 256);
+      assertValidPngBuffer(fromMem.buffer, 256, 256);
+      assert.strictEqual(fromMem.format, 'dxt1');
+      assert.ok(fromPath.buffer.equals(fromMem.buffer), 'Path and Buffer inputs must yield identical PNG bytes');
+
+      // dxtToPngStream from in-memory Buffer (zero disk I/O, even with delayed consumption)
+      const streamRes = await dxtToPngStream(dxtBuf);
+      await new Promise(resolve => setTimeout(resolve, 25));
+      const streamedPng = await collectStream(streamRes.stream);
+      assertValidPngBuffer(streamedPng, 256, 256);
+      assert.strictEqual(streamRes.width, 256);
+      assert.strictEqual(streamRes.height, 256);
+
+      // dxtToPngFile + legacy default call
+      const outPath = path.join(tmpBase, 'api-dxt', 'out.png');
+      const fileRes = await dxtToPngFile(dxtBuf, outPath);
+      assertValidPng(fileRes.output, 256, 256);
+
+      const legacyPath = path.join(tmpBase, 'api-dxt', 'legacy.png');
+      const legacyRes = await dxtToPng(SAMPLE_DXT_1, legacyPath);
+      assertValidPng(legacyRes.output, 16, 16);
+
+      // Pure in-memory repackDxtToBuffer & repackDxtToStream
+      const repackedBufRes = await repackDxtToBuffer(dxtBuf, fromMem.buffer, { minFormat: 'dxt3', quality: 'fast' });
+      assert.strictEqual(repackedBufRes.format, 'dxt3');
+      assert.strictEqual(repackedBufRes.version, 3);
+      assert.ok(Buffer.isBuffer(repackedBufRes.buffer));
+      const reDecoded = await dxtToPngBuffer(repackedBufRes.buffer);
+      assert.strictEqual(reDecoded.format, 'dxt3');
+      assertValidPngBuffer(reDecoded.buffer, 256, 256);
+
+      const repackedStreamRes = await repackDxtToStream(dxtBuf, fromMem.buffer);
+      const streamedDxt = await collectStream(repackedStreamRes.stream);
+      assert.strictEqual(streamedDxt.length, dxtBuf.length);
+
+      console.log('PASS: Programmatic DXT File/Buffer/Stream decode and repack APIs verified');
+    }
+
+    // 22. Programmatic GTT APIs: gttToPngFile, gttToPngBuffer, gttToPngStream & in-memory repackGttToBuffer/Stream
+    {
+      const {
+        gttToPngFile,
+        gttToPngBuffer,
+        gttToPngStream,
+        repackGttToBuffer,
+        repackGttToStream
+      } = dxtToPng;
+
+      const gttBuf = fs.readFileSync(SAMPLE_GTT);
+
+      // gttToPngBuffer (all 8) from Buffer
+      const allBuffers = await gttToPngBuffer(gttBuf);
+      assert.strictEqual(allBuffers.length, 8);
+      for (let i = 0; i < 8; i++) {
+        assert.strictEqual(allBuffers[i].index, i);
+        assertValidPngBuffer(allBuffers[i].buffer, 128, 128);
+      }
+
+      // gttToPngBuffer selective single index & indices array
+      const onlyIdx3 = await gttToPngBuffer(gttBuf, { index: 3 });
+      assert.strictEqual(onlyIdx3.length, 1);
+      assert.strictEqual(onlyIdx3[0].index, 3);
+      assert.ok(onlyIdx3[0].buffer.equals(allBuffers[3].buffer));
+
+      // gttToPngStream (selective indices) from Buffer
+      const streams = await gttToPngStream(gttBuf, { indices: [0, 5] });
+      assert.strictEqual(streams.length, 2);
+      const s0 = await collectStream(streams[0].stream);
+      const s5 = await collectStream(streams[1].stream);
+      assertValidPngBuffer(s0, 128, 128);
+      assertValidPngBuffer(s5, 128, 128);
+
+      // gttToPngFile
+      const gttFileRes = await gttToPngFile(gttBuf, path.join(tmpBase, 'api-gtt', 'tile.png'), { index: 0 });
+      assert.strictEqual(gttFileRes.length, 1);
+      assertValidPng(gttFileRes[0].output, 128, 128);
+
+      // Pure in-memory repackGttToBuffer & repackGttToStream
+      const pngBufList = allBuffers.map(item => item.buffer);
+      const repackedGttBuf = await repackGttToBuffer(gttBuf, pngBufList, { quality: 'fast' });
+      assert.strictEqual(repackedGttBuf.blocks, 8);
+      assert.strictEqual(repackedGttBuf.buffer.length, gttBuf.length);
+
+      const repackedGttStream = await repackGttToStream(gttBuf, pngBufList, { minFormat: 'dxt3', quality: 'fast' });
+      const streamedGtt = await collectStream(repackedGttStream.stream);
+      const checkGtt = await gttToPngBuffer(streamedGtt, { index: 0 });
+      assert.strictEqual(checkGtt[0].format, 'dxt3');
+      assertValidPngBuffer(checkGtt[0].buffer, 128, 128);
+
+      console.log('PASS: Programmatic GTT File/Buffer/Stream decode and repack APIs verified');
+    }
   } finally {
     fs.rmSync(tmpBase, { recursive: true, force: true });
   }
 }
 
-try {
-  runAllTests();
-  console.log('\nALL TESTS PASSED!');
-} catch (err) {
-  console.error('TEST FAILED!');
-  console.error(err);
-  process.exitCode = 1;
-}
+runAllTests()
+  .then(() => {
+    console.log('\nALL TESTS PASSED!');
+  })
+  .catch(err => {
+    console.error('TEST FAILED!');
+    console.error(err);
+    process.exitCode = 1;
+  });

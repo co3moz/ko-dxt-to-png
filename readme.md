@@ -102,3 +102,43 @@ Format quality order (`--min-format` / `--max-format`): `dxt1` < `dxt3` < `dxt5`
 - `-f, --force`: Overwrite existing output files instead of warning and skipping.
 - `-V, --version`: Show version number.
 - `-h, --help`: Show help and examples.
+
+## Programmatic API
+
+All functions accept either a file path (`string`) or an in-memory `Buffer` / `Uint8Array`, so you can convert or repack textures directly in memory or pipe them to HTTP responses / network streams without writing temporary files.
+
+```js
+const {
+  dxtToPngFile,
+  dxtToPngBuffer,
+  dxtToPngStream,
+  gttToPngFile,
+  gttToPngBuffer,
+  gttToPngStream,
+  repackDxtToFile,
+  repackDxtToBuffer,
+  repackDxtToStream,
+  repackGttToFile,
+  repackGttToBuffer,
+  repackGttToStream
+} = require('ko-dxt-to-png');
+
+// DXT -> PNG (File / Buffer / Stream)
+await dxtToPngFile('item.dxt', 'item.png');
+const { buffer, width, height, format } = await dxtToPngBuffer('item.dxt');
+const { stream } = await dxtToPngStream(dxtBuffer); // stream.pipe(httpResponse)
+
+// GTT -> PNG (all tiles or selective { index } / { indices })
+await gttToPngFile('04el_ground_01_0.gtt', 'out/tile.png'); // tile_0.png .. tile_7.png
+const tiles = await gttToPngBuffer('04el_ground_01_0.gtt'); // [{ index, buffer, width, height, format }, ...]
+const [tile3] = await gttToPngStream(gttBuffer, { index: 3 }); // tile3.stream.pipe(res)
+
+// PNG -> DXT / GTT (File / Buffer / Stream)
+const repacked = await repackDxtToBuffer(origDxtBuffer, upscaledPngBuffer, {
+  minFormat: 'dxt3',
+  maxFormat: 'dxt5',
+  quality: 'fast'
+});
+const { stream: dxtStream } = await repackDxtToStream('item.dxt', 'item_4x.png');
+await repackGttToFile('04el_ground_01_0.gtt', pngPathsOrBuffers, 'out.gtt', { minFormat: 'dxt3' });
+```
