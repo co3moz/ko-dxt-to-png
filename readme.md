@@ -105,10 +105,11 @@ Format quality order (`--min-format` / `--max-format`): `dxt1` < `dxt3` < `dxt5`
 
 ## Programmatic API
 
-All functions accept either a file path (`string`) or an in-memory `Buffer` / `Uint8Array`, so you can convert or repack textures directly in memory or pipe them to HTTP responses / network streams without writing temporary files.
+Supports both **CommonJS** (`require`) and **ES Modules** (`import`). All functions accept either a file path (`string`) or an in-memory `Buffer` / `Uint8Array`, so you can convert or repack textures directly in memory or pipe them to HTTP responses / network streams without writing temporary files.
 
 ```js
-const {
+// ESM (import)
+import {
   dxtToPngFile,
   dxtToPngBuffer,
   dxtToPngStream,
@@ -121,7 +122,10 @@ const {
   repackGttToFile,
   repackGttToBuffer,
   repackGttToStream
-} = require('ko-dxt-to-png');
+} from 'ko-dxt-to-png';
+
+// Or CommonJS (require)
+// const { dxtToPngFile, dxtToPngBuffer, ... } = require('ko-dxt-to-png');
 
 // DXT -> PNG (File / Buffer / Stream)
 await dxtToPngFile('item.dxt', 'item.png');

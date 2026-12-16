@@ -3,6 +3,13 @@
   "version": "1.7.1",
   "description": "Knight Online texture to png converter",
   "main": "src/index.cjs",
+  "exports": {
+    ".": {
+      "import": "./src/index.mjs",
+      "require": "./src/index.cjs",
+      "default": "./src/index.cjs"
+    }
+  },
   "scripts": {
     "test": "node test/test.cjs"
   },

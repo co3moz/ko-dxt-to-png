@@ -415,46 +415,44 @@ async function gttToPngFile(input, outputLocationOrResolver, options = {}) {
 }
 
 // Default export remains callable for backwards compatibility while exposing all named APIs
-const api = dxtToPngFile;
+module.exports = dxtToPngFile;
 
 // Primary DXT -> PNG APIs
-api.dxtToPngFile = dxtToPngFile;
-api.dxtToPngBuffer = dxtToPngBuffer;
-api.dxtToPngStream = dxtToPngStream;
-api.dxtToPng = dxtToPngFile; // backwards-compatible alias
-api.decodeDxt = decodeDxt;
+module.exports.dxtToPngFile = dxtToPngFile;
+module.exports.dxtToPngBuffer = dxtToPngBuffer;
+module.exports.dxtToPngStream = dxtToPngStream;
+module.exports.dxtToPng = dxtToPngFile; // backwards-compatible alias
+module.exports.decodeDxt = decodeDxt;
 
 // Primary GTT -> PNG APIs
-api.gttToPngFile = gttToPngFile;
-api.gttToPngBuffer = gttToPngBuffer;
-api.gttToPngStream = gttToPngStream;
-api.gttToPng = gttToPngFile; // backwards-compatible alias
-api.decodeGtt = decodeGtt;
+module.exports.gttToPngFile = gttToPngFile;
+module.exports.gttToPngBuffer = gttToPngBuffer;
+module.exports.gttToPngStream = gttToPngStream;
+module.exports.gttToPng = gttToPngFile; // backwards-compatible alias
+module.exports.decodeGtt = decodeGtt;
 
 // Repack PNG -> DXT / GTT APIs
-api.repackDxtToFile = repackDxtToFile;
-api.repackDxtToBuffer = repackDxtToBuffer;
-api.repackDxtToStream = repackDxtToStream;
-api.repackDxt = repackDxt;
-api.repackGttToFile = repackGttToFile;
-api.repackGttToBuffer = repackGttToBuffer;
-api.repackGttToStream = repackGttToStream;
-api.repackGtt = repackGtt;
+module.exports.repackDxtToFile = repackDxtToFile;
+module.exports.repackDxtToBuffer = repackDxtToBuffer;
+module.exports.repackDxtToStream = repackDxtToStream;
+module.exports.repackDxt = repackDxt;
+module.exports.repackGttToFile = repackGttToFile;
+module.exports.repackGttToBuffer = repackGttToBuffer;
+module.exports.repackGttToStream = repackGttToStream;
+module.exports.repackGtt = repackGtt;
 
 // Low-level utilities & constants
-api.DEFAULT_QUALITY = DEFAULT_QUALITY;
-api.FORMAT_ORDER = FORMAT_ORDER;
-api.QUALITY_LEVELS = QUALITY_LEVELS;
-api.createPngStream = createPngStream;
-api.decodeNtfBlock = decodeNtfBlock;
-api.encodeNtfBlock = encodeNtfBlock;
-api.encodePngBuffer = encodePngBuffer;
-api.encodeTga = encodeTga;
-api.findNtfBlocks = findNtfBlocks;
-api.inspectDxtReference = inspectDxtReference;
-api.inspectGttReference = inspectGttReference;
-api.readGtt = readGtt;
-api.resolveTargetFormat = resolveTargetFormat;
-api.writePng = writePng;
-
-module.exports = api;
+module.exports.DEFAULT_QUALITY = DEFAULT_QUALITY;
+module.exports.FORMAT_ORDER = FORMAT_ORDER;
+module.exports.QUALITY_LEVELS = QUALITY_LEVELS;
+module.exports.createPngStream = createPngStream;
+module.exports.decodeNtfBlock = decodeNtfBlock;
+module.exports.encodeNtfBlock = encodeNtfBlock;
+module.exports.encodePngBuffer = encodePngBuffer;
+module.exports.encodeTga = encodeTga;
+module.exports.findNtfBlocks = findNtfBlocks;
+module.exports.inspectDxtReference = inspectDxtReference;
+module.exports.inspectGttReference = inspectGttReference;
+module.exports.readGtt = readGtt;
+module.exports.resolveTargetFormat = resolveTargetFormat;
+module.exports.writePng = writePng;

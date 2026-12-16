@@ -729,6 +729,40 @@ async function runAllTests() {
 
       console.log('PASS: Programmatic GTT File/Buffer/Stream decode and repack APIs verified');
     }
+
+    // 23. Dual CJS + ESM package import verification
+    {
+      const esmCheck = spawnSync(
+        process.execPath,
+        [
+          '--input-type=module',
+          '-e',
+          `import def, { dxtToPngFile, dxtToPngBuffer, dxtToPngStream, gttToPngFile, gttToPngBuffer, gttToPngStream, repackDxtToBuffer, repackGttToBuffer } from 'ko-dxt-to-png';
+           const res = await dxtToPngBuffer(${JSON.stringify(SAMPLE_DXT_1)});
+           if (typeof def !== 'function' || typeof dxtToPngFile !== 'function' || typeof gttToPngStream !== 'function' || res.width !== 16 || !Buffer.isBuffer(res.buffer)) {
+             process.exit(1);
+           }`
+        ],
+        { cwd: path.resolve(__dirname, '..'), encoding: 'utf8' }
+      );
+      assert.strictEqual(esmCheck.status, 0, `ESM import failed:\n${esmCheck.stderr}`);
+
+      const cjsCheck = spawnSync(
+        process.execPath,
+        [
+          '-e',
+          `const def = require('ko-dxt-to-png');
+           const { dxtToPngFile, dxtToPngBuffer, gttToPngBuffer, repackDxtToBuffer } = require('ko-dxt-to-png');
+           if (typeof def !== 'function' || def !== dxtToPngFile || typeof dxtToPngBuffer !== 'function' || typeof gttToPngBuffer !== 'function' || typeof repackDxtToBuffer !== 'function') {
+             process.exit(1);
+           }`
+        ],
+        { cwd: path.resolve(__dirname, '..'), encoding: 'utf8' }
+      );
+      assert.strictEqual(cjsCheck.status, 0, `CJS require failed:\n${cjsCheck.stderr}`);
+
+      console.log('PASS: Dual CommonJS (require) and ES Module (import) exports verified');
+    }
   } finally {
     fs.rmSync(tmpBase, { recursive: true, force: true });
   }
