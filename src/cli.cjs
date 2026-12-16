@@ -1,15 +1,22 @@
 const { Command } = require('commander');
+const { Worker } = require('worker_threads');
+const os = require('os');
 const dxtToPNG = require('./index.cjs');
 const {
+  DEFAULT_QUALITY,
   FORMAT_ORDER,
+  QUALITY_LEVELS,
   inspectGttReference,
-  normalizeFormatName,
-  repackDxt,
-  repackGtt
+  normalizeQuality,
+  validateFormatBounds
 } = require('./encoder.cjs');
+const { executeTask } = require('./worker.cjs');
 const path = require('path');
 const fs = require('fs');
 const pkg = require('../package.json');
+
+const DEFAULT_THREADS = 2;
+const WORKER_SCRIPT = path.join(__dirname, 'worker.cjs');
 
 const EXAMPLES_TEXT = [
   'Examples:',
@@ -22,8 +29,112 @@ const EXAMPLES_TEXT = [
   '  npx ko-dxt-to-png "./**/*.dxt" -o output -I',
   '  npx ko-dxt-to-png "./dtex/**/*.gtt" -o hd',
   '  npx ko-dxt-to-png "./**/*.{dxt,gtt}" --repack output_4x -o output_dxt',
-  '  npx ko-dxt-to-png "./**/*.{dxt,gtt}" --repack output_4x -o output_dxt --min-format dxt3'
+  '  npx ko-dxt-to-png "./**/*.{dxt,gtt}" --repack output_4x -o output_dxt --min-format dxt3 --max-format dxt5 --quality fast --thread 4'
 ].join('\n');
+
+function parseThreadCount(rawValue) {
+  if (rawValue === undefined || rawValue === null || rawValue === '') {
+    return DEFAULT_THREADS;
+  }
+
+  const str = String(rawValue).trim().toLowerCase();
+  if (str === 'auto' || str === 'max') {
+    const cpuCount = typeof os.availableParallelism === 'function'
+      ? os.availableParallelism()
+      : os.cpus().length;
+    return Math.max(1, cpuCount || DEFAULT_THREADS);
+  }
+
+  if (!/^\d+$/.test(str)) {
+    throw new Error(`Invalid thread count "${rawValue}". Provide a positive integer (e.g. 2, 4, 8) or "auto".`);
+  }
+
+  const parsed = Number.parseInt(str, 10);
+  if (parsed < 1) {
+    throw new Error(`Invalid thread count "${rawValue}". Must be at least 1.`);
+  }
+
+  return parsed;
+}
+
+function normalizeOutputKey(outputPath) {
+  return process.platform === 'win32' || process.platform === 'darwin'
+    ? outputPath.toLowerCase()
+    : outputPath;
+}
+
+async function runTasksWithPool(tasks, threadCount, onComplete) {
+  if (tasks.length === 0) return;
+
+  const effectiveThreads = Math.min(threadCount, tasks.length);
+
+  if (effectiveThreads <= 1) {
+    for (let i = 0; i < tasks.length; i++) {
+      try {
+        const results = await executeTask(tasks[i]);
+        onComplete(tasks[i], { ok: true, results });
+      } catch (err) {
+        onComplete(tasks[i], { ok: false, error: err && err.message ? err.message : String(err) });
+      }
+    }
+    return;
+  }
+
+  await new Promise((resolve, reject) => {
+    const workers = [];
+    let nextTaskIndex = 0;
+    let finishedCount = 0;
+    let settled = false;
+
+    function cleanup() {
+      for (const worker of workers) {
+        worker.terminate().catch(() => {});
+      }
+    }
+
+    function dispatchNext(worker) {
+      if (nextTaskIndex >= tasks.length) {
+        worker.terminate().catch(() => {});
+        return;
+      }
+      const taskId = nextTaskIndex++;
+      worker.postMessage({ id: taskId, task: tasks[taskId] });
+    }
+
+    for (let w = 0; w < effectiveThreads; w++) {
+      const worker = new Worker(WORKER_SCRIPT);
+      workers.push(worker);
+
+      worker.on('message', msg => {
+        if (settled) return;
+        const task = tasks[msg.id];
+        if (msg.ok) {
+          onComplete(task, { ok: true, results: msg.results });
+        } else {
+          onComplete(task, { ok: false, error: msg.error });
+        }
+
+        finishedCount++;
+        if (finishedCount === tasks.length) {
+          settled = true;
+          cleanup();
+          resolve();
+        } else {
+          dispatchNext(worker);
+        }
+      });
+
+      worker.on('error', err => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      });
+
+      dispatchNext(worker);
+    }
+  });
+}
 
 function isGttFile(filePath) {
   return path.extname(filePath).toLowerCase() === '.gtt';
@@ -548,16 +659,17 @@ function createPngLookup(pngRootDir) {
   };
 }
 
-async function runRepackMode(files, options, cwd) {
+async function runRepackMode(files, options, cwd, threadCount, quality) {
   let minFormat = null;
-  if (options.minFormat) {
-    try {
-      minFormat = normalizeFormatName(options.minFormat);
-    } catch (err) {
-      console.error('Error: ' + err.message);
-      process.exitCode = 1;
-      return;
-    }
+  let maxFormat = null;
+  try {
+    const bounds = validateFormatBounds(options.minFormat, options.maxFormat);
+    minFormat = bounds.minFormat;
+    maxFormat = bounds.maxFormat;
+  } catch (err) {
+    console.error('Error: ' + err.message);
+    process.exitCode = 1;
+    return;
   }
 
   if (!options.output) {
@@ -604,19 +716,24 @@ async function runRepackMode(files, options, cwd) {
   }
 
   const findPng = isSinglePng ? null : createPngLookup(repackSource);
+  const reservedOutputs = new Set();
+  const tasks = [];
   let converted = 0;
   let skipped = 0;
   let failed = 0;
+  let completedFiles = 0;
   const total = files.length;
+
+  const formatProgress = () => (total > 1 ? `${Math.floor((completedFiles / total) * 100)}% | ` : '');
 
   for (let idx = 0; idx < total; idx++) {
     const entry = files[idx];
-    const progress = total > 1 ? `${Math.floor(((idx + 1) / total) * 100)}% | ` : '';
     const outputPath = resolveRepackOutputPath(entry, outputSpec, options, cwd);
-    const exists = fs.existsSync(outputPath);
+    const outKey = normalizeOutputKey(outputPath);
 
-    if (exists && !options.force) {
-      console.warn(`${progress}Warning: output file already exists, skipping: ${outputPath}`);
+    if (!options.force && (fs.existsSync(outputPath) || reservedOutputs.has(outKey))) {
+      completedFiles++;
+      console.warn(`${formatProgress()}Warning: output file already exists, skipping: ${outputPath}`);
       skipped++;
       continue;
     }
@@ -631,8 +748,9 @@ async function runRepackMode(files, options, cwd) {
       try {
         gttRef = inspectGttReference(entry.filePath);
       } catch (err) {
+        completedFiles++;
         failed++;
-        console.error(`${progress}Error inspecting ${entry.filePath}: ${err.message || err}`);
+        console.error(`${formatProgress()}Error inspecting ${entry.filePath}: ${err.message || err}`);
         continue;
       }
 
@@ -649,48 +767,60 @@ async function runRepackMode(files, options, cwd) {
 
       if (missingIndices.length > 0) {
         const foundCount = gttRef.blocks.length - missingIndices.length;
-        console.warn(`${progress}Warning: missing PNG(s) for ${entry.filePath} (${foundCount}/${gttRef.blocks.length} found, missing indices: ${missingIndices.join(', ')}), skipping`);
+        completedFiles++;
+        console.warn(`${formatProgress()}Warning: missing PNG(s) for ${entry.filePath} (${foundCount}/${gttRef.blocks.length} found, missing indices: ${missingIndices.join(', ')}), skipping`);
         skipped++;
         continue;
       }
 
-      try {
-        fs.mkdirSync(path.dirname(outputPath), { recursive: true });
-        if (exists && options.force) {
-          fs.unlinkSync(outputPath);
-        }
-
-        const result = await repackGtt(entry.filePath, pngPaths, outputPath, { minFormat });
-        converted++;
-        console.log(`${progress}${JSON.stringify(result)}`);
-      } catch (err) {
-        failed++;
-        console.error(`${progress}Error repacking ${entry.filePath}: ${err.message || err}`);
-      }
+      reservedOutputs.add(outKey);
+      tasks.push({
+        type: 'repack-gtt',
+        referencePath: entry.filePath,
+        pngPaths,
+        outputPath,
+        force: Boolean(options.force),
+        minFormat,
+        maxFormat,
+        quality
+      });
       continue;
     }
 
     const pngPath = isSinglePng ? repackSource : findPng(relDir, stem);
     if (!pngPath) {
-      console.warn(`${progress}Warning: matching PNG not found for ${entry.filePath}, skipping`);
+      completedFiles++;
+      console.warn(`${formatProgress()}Warning: matching PNG not found for ${entry.filePath}, skipping`);
       skipped++;
       continue;
     }
 
-    try {
-      fs.mkdirSync(path.dirname(outputPath), { recursive: true });
-      if (exists && options.force) {
-        fs.unlinkSync(outputPath);
-      }
-
-      const result = await repackDxt(entry.filePath, pngPath, outputPath, { minFormat });
-      converted++;
-      console.log(`${progress}${JSON.stringify(result)}`);
-    } catch (err) {
-      failed++;
-      console.error(`${progress}Error repacking ${entry.filePath}: ${err.message || err}`);
-    }
+    reservedOutputs.add(outKey);
+    tasks.push({
+      type: 'repack-dxt',
+      referencePath: entry.filePath,
+      pngPath,
+      outputPath,
+      force: Boolean(options.force),
+      minFormat,
+      maxFormat,
+      quality
+    });
   }
+
+  await runTasksWithPool(tasks, threadCount, (task, outcome) => {
+    completedFiles++;
+    const progress = formatProgress();
+    if (outcome.ok) {
+      for (const result of outcome.results) {
+        converted++;
+        console.log(`${progress}${JSON.stringify(result)}`);
+      }
+    } else {
+      failed++;
+      console.error(`${progress}Error repacking ${task.referencePath}: ${outcome.error}`);
+    }
+  });
 
   if (total > 1) {
     console.log(`Done: ${converted} repacked, ${skipped} skipped, ${failed} failed (total ${total}).`);
@@ -711,6 +841,9 @@ async function runCli(argv = process.argv, cwd = process.cwd()) {
     .option('-o, --output <path>', 'output file, directory, or wildcard pattern (e.g. test.png, output, output/**/*.test.png, output/*.png)')
     .option('--repack <pngPath>', 'repack reference .dxt/.gtt files using PNGs from a directory or single PNG file')
     .option('--min-format <format>', `minimum target texture format when repacking (${FORMAT_ORDER.join(', ')})`)
+    .option('--max-format <format>', `maximum target texture format when repacking (${FORMAT_ORDER.join(', ')})`)
+    .option('-q, --quality <level>', `DXT compression quality when repacking (${QUALITY_LEVELS.join(', ')})`, DEFAULT_QUALITY)
+    .option('-t, --thread <count>', 'number of worker threads (positive integer or "auto")', String(DEFAULT_THREADS))
     .option('-I, --preserve-case', 'preserve original filename/extension case (disables default lowercase)', false)
     .option('-f, --force', 'overwrite existing output files', false)
     .version(pkg.version)
@@ -729,8 +862,19 @@ async function runCli(argv = process.argv, cwd = process.cwd()) {
     return;
   }
 
-  if (options.minFormat && !options.repack) {
-    console.error('Error: --min-format can only be used together with --repack.');
+  let threadCount;
+  let quality;
+  try {
+    threadCount = parseThreadCount(options.thread);
+    quality = normalizeQuality(options.quality);
+  } catch (err) {
+    console.error('Error: ' + err.message);
+    process.exitCode = 1;
+    return;
+  }
+
+  if ((options.minFormat || options.maxFormat) && !options.repack) {
+    console.error('Error: --min-format and --max-format can only be used together with --repack.');
     process.exitCode = 1;
     return;
   }
@@ -752,7 +896,7 @@ async function runCli(argv = process.argv, cwd = process.cwd()) {
   }
 
   if (options.repack) {
-    await runRepackMode(files, options, cwd);
+    await runRepackMode(files, options, cwd, threadCount, quality);
     return;
   }
 
@@ -765,83 +909,91 @@ async function runCli(argv = process.argv, cwd = process.cwd()) {
     return;
   }
 
+  const reservedOutputs = new Set();
+  const tasks = [];
   let converted = 0;
   let skipped = 0;
   let failed = 0;
+  let completedFiles = 0;
   const total = files.length;
+
+  const formatProgress = () => (total > 1 ? `${Math.floor((completedFiles / total) * 100)}% | ` : '');
 
   for (let idx = 0; idx < total; idx++) {
     const entry = files[idx];
-    const progress = total > 1 ? `${Math.floor(((idx + 1) / total) * 100)}% | ` : '';
 
     if (isGttFile(entry.filePath)) {
-      let gttData;
+      let gttRef;
       try {
-        gttData = await dxtToPNG.readGtt(entry.filePath);
+        gttRef = inspectGttReference(entry.filePath);
       } catch (err) {
+        completedFiles++;
         failed++;
-        console.error(`${progress}Error reading ${entry.filePath}: ${err.message || err}`);
+        console.error(`${formatProgress()}Error reading ${entry.filePath}: ${err.message || err}`);
         continue;
       }
 
-      for (const block of gttData.blocks) {
+      const itemsToConvert = [];
+      for (const block of gttRef.blocks) {
         const outputPath = resolveOutputPath(entry, outputSpec, options, cwd, block.index);
-        const exists = fs.existsSync(outputPath);
+        const outKey = normalizeOutputKey(outputPath);
 
-        if (exists && !options.force) {
-          console.warn(`${progress}Warning: output file already exists, skipping: ${outputPath}`);
+        if (!options.force && (fs.existsSync(outputPath) || reservedOutputs.has(outKey))) {
+          console.warn(`${formatProgress()}Warning: output file already exists, skipping: ${outputPath}`);
           skipped++;
           continue;
         }
 
-        try {
-          fs.mkdirSync(path.dirname(outputPath), { recursive: true });
-          if (exists && options.force) {
-            fs.unlinkSync(outputPath);
-          }
-
-          const decoded = dxtToPNG.decodeNtfBlock(gttData.buffer, block.ntfOffset, block.endOffset);
-          const writtenPath = await dxtToPNG.writePng(decoded.data, decoded.width, decoded.height, outputPath);
-          converted++;
-          console.log(`${progress}${JSON.stringify({
-            file: entry.filePath,
-            index: block.index,
-            name: '',
-            format: decoded.format,
-            width: decoded.width,
-            height: decoded.height,
-            output: writtenPath
-          })}`);
-        } catch (err) {
-          failed++;
-          console.error(`${progress}Error converting ${entry.filePath} [#${block.index}]: ${err.message || err}`);
-        }
+        reservedOutputs.add(outKey);
+        itemsToConvert.push({ index: block.index, outputPath });
       }
+
+      if (itemsToConvert.length === 0) {
+        completedFiles++;
+        continue;
+      }
+
+      tasks.push({
+        type: 'gtt-to-png',
+        inputPath: entry.filePath,
+        items: itemsToConvert,
+        force: Boolean(options.force)
+      });
       continue;
     }
 
     const outputPath = resolveOutputPath(entry, outputSpec, options, cwd);
-    const exists = fs.existsSync(outputPath);
-    if (exists && !options.force) {
-      console.warn(`${progress}Warning: output file already exists, skipping: ${outputPath}`);
+    const outKey = normalizeOutputKey(outputPath);
+
+    if (!options.force && (fs.existsSync(outputPath) || reservedOutputs.has(outKey))) {
+      completedFiles++;
+      console.warn(`${formatProgress()}Warning: output file already exists, skipping: ${outputPath}`);
       skipped++;
       continue;
     }
 
-    try {
-      fs.mkdirSync(path.dirname(outputPath), { recursive: true });
-      if (exists && options.force) {
-        fs.unlinkSync(outputPath);
-      }
-
-      const result = await dxtToPNG(entry.filePath, outputPath);
-      converted++;
-      console.log(`${progress}${JSON.stringify(result)}`);
-    } catch (err) {
-      failed++;
-      console.error(`${progress}Error converting ${entry.filePath}: ${err.message || err}`);
-    }
+    reservedOutputs.add(outKey);
+    tasks.push({
+      type: 'dxt-to-png',
+      inputPath: entry.filePath,
+      outputPath,
+      force: Boolean(options.force)
+    });
   }
+
+  await runTasksWithPool(tasks, threadCount, (task, outcome) => {
+    completedFiles++;
+    const progress = formatProgress();
+    if (outcome.ok) {
+      for (const result of outcome.results) {
+        converted++;
+        console.log(`${progress}${JSON.stringify(result)}`);
+      }
+    } else {
+      failed++;
+      console.error(`${progress}Error converting ${task.inputPath}: ${outcome.error}`);
+    }
+  });
 
   const totalOutputs = converted + skipped + failed;
   if (total > 1 || totalOutputs > 1) {
@@ -854,12 +1006,14 @@ async function runCli(argv = process.argv, cwd = process.cwd()) {
 }
 
 module.exports = {
+  DEFAULT_THREADS,
   EXAMPLES_TEXT,
   classifyOutput,
   expandGlob,
   formatPngExtension,
   globToRegExp,
   isGttFile,
+  parseThreadCount,
   resolveInputs,
   resolveOutputPath,
   resolveRepackOutputPath,

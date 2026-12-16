@@ -497,11 +497,109 @@ function runAllTests() {
       assert.notStrictEqual(minNoRepack.status, 0);
       assert.match(minNoRepack.stderr, /only be used together with --repack/i);
 
+      const maxNoRepack = runBin(['Present.DXT', '--max-format', 'dxt5'], dir);
+      assert.notStrictEqual(maxNoRepack.status, 0);
+      assert.match(maxNoRepack.stderr, /only be used together with --repack/i);
+
       const badFormat = runBin(['Present.DXT', '--repack', 'pngs', '-o', 'out2', '--min-format', 'dxt2'], dir);
       assert.notStrictEqual(badFormat.status, 0);
       assert.match(badFormat.stderr, /Invalid format/i);
 
+      const invertedBounds = runBin(
+        ['Present.DXT', '--repack', 'pngs', '-o', 'out2', '--min-format', 'a8r8g8b8', '--max-format', 'dxt3'],
+        dir
+      );
+      assert.notStrictEqual(invertedBounds.status, 0);
+      assert.match(invertedBounds.stderr, /cannot be higher than --max-format/i);
+
       console.log('PASS: Repack missing-PNG skips, single-file repack, -I casing, and validation errors verified');
+    }
+
+    // 19. --max-format dxt5 and combined --min-format dxt3 --max-format dxt5
+    {
+      const dir = path.join(tmpBase, 'repack-max-format');
+      copyFixture(path.join(__dirname, 'dxt1.dxt'), path.join(dir, 'dxt1.dxt'));
+      copyFixture(path.join(__dirname, 'dxt3.dxt'), path.join(dir, 'dxt3.dxt'));
+      copyFixture(path.join(__dirname, 'a4r4g4b4.dxt'), path.join(dir, 'a4r4g4b4.dxt'));
+      copyFixture(path.join(__dirname, 'a8r8g8b8.dxt'), path.join(dir, 'a8r8g8b8.dxt'));
+
+      const fwd = runBin(['./*.dxt', '-o', 'pngs'], dir);
+      assert.strictEqual(fwd.status, 0, fwd.stderr);
+
+      // --max-format dxt5 only: dxt1/dxt3 untouched, a4r4g4b4/a8r8g8b8 clamped to dxt5
+      const maxRes = runBin(['./*.dxt', '--repack', 'pngs', '-o', 'out_max', '--max-format', 'dxt5'], dir);
+      assert.strictEqual(maxRes.status, 0, maxRes.stderr);
+
+      assert.strictEqual(dxtToPng.inspectDxtReference(path.join(dir, 'out_max', 'dxt1.dxt')).format, 'dxt1');
+      assert.strictEqual(dxtToPng.inspectDxtReference(path.join(dir, 'out_max', 'dxt3.dxt')).format, 'dxt3');
+      assert.strictEqual(dxtToPng.inspectDxtReference(path.join(dir, 'out_max', 'a4r4g4b4.dxt')).format, 'dxt5');
+      assert.strictEqual(dxtToPng.inspectDxtReference(path.join(dir, 'out_max', 'a8r8g8b8.dxt')).format, 'dxt5');
+
+      // Combined --min-format dxt3 --max-format dxt5: dxt1 -> dxt3, dxt3 -> dxt3, uncompressed -> dxt5
+      const rangeRes = runBin(
+        ['./*.dxt', '--repack', 'pngs', '-o', 'out_range', '--min-format', 'dxt3', '--max-format', 'dxt5'],
+        dir
+      );
+      assert.strictEqual(rangeRes.status, 0, rangeRes.stderr);
+
+      assert.strictEqual(dxtToPng.inspectDxtReference(path.join(dir, 'out_range', 'dxt1.dxt')).format, 'dxt3');
+      assert.strictEqual(dxtToPng.inspectDxtReference(path.join(dir, 'out_range', 'dxt3.dxt')).format, 'dxt3');
+      assert.strictEqual(dxtToPng.inspectDxtReference(path.join(dir, 'out_range', 'a4r4g4b4.dxt')).format, 'dxt5');
+      assert.strictEqual(dxtToPng.inspectDxtReference(path.join(dir, 'out_range', 'a8r8g8b8.dxt')).format, 'dxt5');
+
+      // Verify clamped DXT5 outputs decode back cleanly to valid PNGs
+      const reDecode = runBin(['./out_range/*.dxt', '-o', 'redecoded'], dir);
+      assert.strictEqual(reDecode.status, 0, reDecode.stderr);
+      assertValidPng(path.join(dir, 'redecoded', 'out_range', 'a8r8g8b8.png'), 512, 512);
+      console.log('PASS: --max-format dxt5 and combined --min-format/--max-format clamping verified');
+    }
+
+    // 20. --quality (fast, normal, high) and --thread (1, 4, auto) + validation errors
+    {
+      const dir = path.join(tmpBase, 'quality-and-threads');
+      copyFixture(path.join(__dirname, 'dxt1.dxt'), path.join(dir, 'a.dxt'));
+      copyFixture(path.join(__dirname, 'dxt1.dxt'), path.join(dir, 'b.dxt'));
+      copyFixture(path.join(__dirname, 'dxt1.dxt'), path.join(dir, 'c.dxt'));
+      copyFixture(SAMPLE_GTT, path.join(dir, 'tiles.gtt'));
+
+      // Multi-thread forward export (--thread 4)
+      const fwdRes = runBin(['./*.{dxt,gtt}', '-o', 'pngs', '--thread', '4'], dir);
+      assert.strictEqual(fwdRes.status, 0, fwdRes.stderr);
+      assertValidPng(path.join(dir, 'pngs', 'a.png'), 256, 256);
+      assertValidPng(path.join(dir, 'pngs', 'tiles_7.png'), 128, 128);
+
+      // Default quality (fast) + --thread auto repack
+      const fastRes = runBin(['./*.{dxt,gtt}', '--repack', 'pngs', '-o', 'out_fast', '--thread', 'auto'], dir);
+      assert.strictEqual(fastRes.status, 0, fastRes.stderr);
+      assert.match(fastRes.stdout, /"quality":"fast"/);
+
+      // Explicit --quality normal + --thread 1
+      const normRes = runBin(['a.dxt', '--repack', 'pngs/a.png', '-o', 'out_normal.dxt', '--quality', 'normal', '--thread', '1'], dir);
+      assert.strictEqual(normRes.status, 0, normRes.stderr);
+      assert.match(normRes.stdout, /"quality":"normal"/);
+
+      // Explicit --quality high
+      const highRes = runBin(['a.dxt', '--repack', 'pngs/a.png', '-o', 'out_high.dxt', '--quality', 'high'], dir);
+      assert.strictEqual(highRes.status, 0, highRes.stderr);
+      assert.match(highRes.stdout, /"quality":"high"/);
+
+      // Fixed-bitrate DXT1: fast, normal, and high MUST produce the exact same file size
+      const sizeFast = fs.statSync(path.join(dir, 'out_fast', 'a.dxt')).size;
+      const sizeNorm = fs.statSync(path.join(dir, 'out_normal.dxt')).size;
+      const sizeHigh = fs.statSync(path.join(dir, 'out_high.dxt')).size;
+      assert.strictEqual(sizeFast, sizeNorm);
+      assert.strictEqual(sizeFast, sizeHigh);
+
+      // Invalid --quality and --thread values
+      const badQuality = runBin(['a.dxt', '--quality', 'ultra'], dir);
+      assert.notStrictEqual(badQuality.status, 0);
+      assert.match(badQuality.stderr, /Invalid quality/i);
+
+      const badThread = runBin(['a.dxt', '--thread', '0'], dir);
+      assert.notStrictEqual(badThread.status, 0);
+      assert.match(badThread.stderr, /Invalid thread count/i);
+
+      console.log('PASS: --quality (fast/normal/high) and --thread (1/4/auto) verified');
     }
   } finally {
     fs.rmSync(tmpBase, { recursive: true, force: true });

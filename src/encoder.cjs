@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const dxt = require('dxt-js');
 const fs = require('fs');
 const path = require('path');
@@ -7,6 +8,15 @@ const { topLevelSize } = require('./decryption.cjs');
 const TGA_SIGNATURE = 'TRUEVISION-XFILE.';
 const NTF_SIGNATURE = Buffer.from('NTF');
 const NTF_VERSION_PLAIN = 3;
+
+const QUALITY_FLAGS = {
+  fast: dxt.flags.ColourRangeFit,
+  normal: dxt.flags.ColourClusterFit,
+  high: dxt.flags.ColourIterativeClusterFit
+};
+
+const QUALITY_LEVELS = Object.keys(QUALITY_FLAGS);
+const DEFAULT_QUALITY = 'fast';
 
 const FORMAT_ORDER = [
   'dxt1',
@@ -42,6 +52,17 @@ function isCompressedFormat(format) {
   return format === 'dxt1' || format === 'dxt3' || format === 'dxt5';
 }
 
+function normalizeQuality(quality) {
+  if (quality === undefined || quality === null || quality === '') {
+    return DEFAULT_QUALITY;
+  }
+  const lower = String(quality).toLowerCase().trim();
+  if (!Object.prototype.hasOwnProperty.call(QUALITY_FLAGS, lower)) {
+    throw new Error(`Invalid quality "${quality}". Supported qualities: ${QUALITY_LEVELS.join(', ')}`);
+  }
+  return lower;
+}
+
 function normalizeFormatName(format) {
   if (!format) return null;
   const lower = String(format).toLowerCase().trim();
@@ -51,13 +72,43 @@ function normalizeFormatName(format) {
   return lower;
 }
 
-function resolveTargetFormat(originalFormat, minFormat) {
-  if (!minFormat) return originalFormat;
+function validateFormatBounds(minFormat, maxFormat) {
   const normalizedMin = normalizeFormatName(minFormat);
-  const origRank = FORMAT_ORDER.indexOf(originalFormat);
-  const minRank = FORMAT_ORDER.indexOf(normalizedMin);
-  if (origRank === -1) return normalizedMin;
-  return origRank < minRank ? normalizedMin : originalFormat;
+  const normalizedMax = normalizeFormatName(maxFormat);
+
+  if (normalizedMin && normalizedMax) {
+    const minRank = FORMAT_ORDER.indexOf(normalizedMin);
+    const maxRank = FORMAT_ORDER.indexOf(normalizedMax);
+    if (minRank > maxRank) {
+      throw new Error(`--min-format (${normalizedMin}) cannot be higher than --max-format (${normalizedMax}). Order: ${FORMAT_ORDER.join(' < ')}`);
+    }
+  }
+
+  return { minFormat: normalizedMin, maxFormat: normalizedMax };
+}
+
+function resolveTargetFormat(originalFormat, minFormat, maxFormat) {
+  const bounds = validateFormatBounds(minFormat, maxFormat);
+  let target = originalFormat;
+  let targetRank = FORMAT_ORDER.indexOf(target);
+
+  if (bounds.minFormat) {
+    const minRank = FORMAT_ORDER.indexOf(bounds.minFormat);
+    if (targetRank === -1 || targetRank < minRank) {
+      target = bounds.minFormat;
+      targetRank = minRank;
+    }
+  }
+
+  if (bounds.maxFormat) {
+    const maxRank = FORMAT_ORDER.indexOf(bounds.maxFormat);
+    if (targetRank === -1 || targetRank > maxRank) {
+      target = bounds.maxFormat;
+      targetRank = maxRank;
+    }
+  }
+
+  return target;
 }
 
 function downsampleRgba2x(rgba, width, height) {
@@ -101,16 +152,18 @@ function generateMipChain(rgba, width, height) {
   return levels;
 }
 
-function encodeSurface(rgba, width, height, format) {
+function encodeSurface(rgba, width, height, format, quality = DEFAULT_QUALITY) {
+  const qualityFlag = QUALITY_FLAGS[normalizeQuality(quality)];
+
   switch (format) {
     case 'dxt1':
-      return Buffer.from(dxt.compress(rgba, width, height, dxt.flags.DXT1 | dxt.flags.ColourClusterFit));
+      return Buffer.from(dxt.compress(rgba, width, height, dxt.flags.DXT1 | qualityFlag));
 
     case 'dxt3':
-      return Buffer.from(dxt.compress(rgba, width, height, dxt.flags.DXT3 | dxt.flags.ColourClusterFit));
+      return Buffer.from(dxt.compress(rgba, width, height, dxt.flags.DXT3 | qualityFlag));
 
     case 'dxt5':
-      return Buffer.from(dxt.compress(rgba, width, height, dxt.flags.DXT5 | dxt.flags.ColourClusterFit));
+      return Buffer.from(dxt.compress(rgba, width, height, dxt.flags.DXT5 | qualityFlag));
 
     case 'a8r8g8b8': {
       const out = Buffer.allocUnsafe(width * height * 4);
@@ -178,7 +231,7 @@ function getFallbackFormat(format) {
   return 'a4r4g4b4';
 }
 
-function encodeNtfBlock({ nameBytes, width, height, format, mipMap, rgba }) {
+function encodeNtfBlock({ nameBytes, width, height, format, mipMap, rgba, quality = DEFAULT_QUALITY }) {
   const safeNameBytes = nameBytes && Buffer.isBuffer(nameBytes)
     ? nameBytes
     : Buffer.from(nameBytes || '', 'latin1');
@@ -216,23 +269,23 @@ function encodeNtfBlock({ nameBytes, width, height, format, mipMap, rgba }) {
   if (mipMap) {
     const levels = generateMipChain(rgba, width, height);
     for (const level of levels) {
-      chunks.push(encodeSurface(level.data, level.width, level.height, format));
+      chunks.push(encodeSurface(level.data, level.width, level.height, format, quality));
     }
 
     // Knight Online NTF v3 appends a half-resolution 16-bit fallback mip chain for DXT textures
     if (compressed && levels.length > 1) {
       for (let i = 1; i < levels.length; i++) {
         const level = levels[i];
-        chunks.push(encodeSurface(level.data, level.width, level.height, fallbackFormat));
+        chunks.push(encodeSurface(level.data, level.width, level.height, fallbackFormat, quality));
       }
     }
   } else {
-    chunks.push(encodeSurface(rgba, width, height, format));
+    chunks.push(encodeSurface(rgba, width, height, format, quality));
 
     // Knight Online NTF v3 appends a single half-resolution 16-bit fallback surface when mipMap == 0
     if (width >= 2 && height >= 2) {
       const half = downsampleRgba2x(rgba, width, height);
-      chunks.push(encodeSurface(half.data, half.width, half.height, fallbackFormat));
+      chunks.push(encodeSurface(half.data, half.width, half.height, fallbackFormat, quality));
     }
   }
 
@@ -375,6 +428,7 @@ function inspectGttReference(filePath) {
 async function repackDxt(referenceFile, pngFile, outputFile, options = {}) {
   const ref = inspectDxtReference(referenceFile);
   const png = readPng(pngFile);
+  const quality = normalizeQuality(options.quality);
 
   let outBuffer;
   let targetFormat;
@@ -383,14 +437,15 @@ async function repackDxt(referenceFile, pngFile, outputFile, options = {}) {
     outBuffer = encodeTga(png.data, png.width, png.height);
     targetFormat = 'tga';
   } else {
-    targetFormat = resolveTargetFormat(ref.format, options.minFormat);
+    targetFormat = resolveTargetFormat(ref.format, options.minFormat, options.maxFormat);
     outBuffer = encodeNtfBlock({
       nameBytes: ref.nameBytes,
       width: png.width,
       height: png.height,
       format: targetFormat,
       mipMap: ref.mipMap,
-      rgba: png.data
+      rgba: png.data,
+      quality
     });
   }
 
@@ -403,6 +458,7 @@ async function repackDxt(referenceFile, pngFile, outputFile, options = {}) {
     png: pngFile,
     originalFormat: ref.format,
     format: targetFormat,
+    quality,
     version: ref.kind === 'tga' ? 0 : NTF_VERSION_PLAIN,
     width: png.width,
     height: png.height,
@@ -413,6 +469,7 @@ async function repackDxt(referenceFile, pngFile, outputFile, options = {}) {
 
 async function repackGtt(referenceFile, pngFiles, outputFile, options = {}) {
   const ref = inspectGttReference(referenceFile);
+  const quality = normalizeQuality(options.quality);
 
   if (pngFiles.length !== ref.blocks.length) {
     throw new Error(`Expected ${ref.blocks.length} PNG files for GTT "${referenceFile}", received ${pngFiles.length}`);
@@ -420,30 +477,42 @@ async function repackGtt(referenceFile, pngFiles, outputFile, options = {}) {
 
   const encodedBlocks = [];
   const blockSummaries = [];
+  const blockCache = new Map();
 
   for (let i = 0; i < ref.blocks.length; i++) {
     const blockRef = ref.blocks[i];
     const pngFile = pngFiles[i];
-    const png = readPng(pngFile);
-    const targetFormat = resolveTargetFormat(blockRef.format, options.minFormat);
+    const targetFormat = resolveTargetFormat(blockRef.format, options.minFormat, options.maxFormat);
 
-    const encoded = encodeNtfBlock({
-      nameBytes: Buffer.alloc(0),
-      width: png.width,
-      height: png.height,
-      format: targetFormat,
-      mipMap: blockRef.mipMap,
-      rgba: png.data
-    });
+    // Deduplicate byte-identical PNG blocks inside the same .gtt to skip redundant compression
+    const pngBytes = fs.readFileSync(pngFile);
+    const pngHash = crypto.createHash('sha1').update(pngBytes).digest('hex');
+    const cacheKey = `${pngHash}|${targetFormat}|${blockRef.mipMap}|${quality}`;
 
-    encodedBlocks.push(encoded);
+    let cached = blockCache.get(cacheKey);
+    if (!cached) {
+      const parsed = PNG.sync.read(pngBytes);
+      const encoded = encodeNtfBlock({
+        nameBytes: Buffer.alloc(0),
+        width: parsed.width,
+        height: parsed.height,
+        format: targetFormat,
+        mipMap: blockRef.mipMap,
+        rgba: parsed.data,
+        quality
+      });
+      cached = { encoded, width: parsed.width, height: parsed.height };
+      blockCache.set(cacheKey, cached);
+    }
+
+    encodedBlocks.push(cached.encoded);
     blockSummaries.push({
       index: i,
       png: pngFile,
       originalFormat: blockRef.format,
       format: targetFormat,
-      width: png.width,
-      height: png.height
+      width: cached.width,
+      height: cached.height
     });
   }
 
@@ -457,6 +526,7 @@ async function repackGtt(referenceFile, pngFiles, outputFile, options = {}) {
     blocks: blockSummaries.length,
     version: NTF_VERSION_PLAIN,
     format: blockSummaries[0] ? blockSummaries[0].format : 'unknown',
+    quality,
     width: blockSummaries[0] ? blockSummaries[0].width : 0,
     height: blockSummaries[0] ? blockSummaries[0].height : 0,
     output: resolvedOutput
@@ -465,9 +535,12 @@ async function repackGtt(referenceFile, pngFiles, outputFile, options = {}) {
 
 module.exports = {
   D3D_TO_FORMAT,
+  DEFAULT_QUALITY,
   FORMAT_ORDER,
   FORMAT_TO_D3D,
   NTF_VERSION_PLAIN,
+  QUALITY_FLAGS,
+  QUALITY_LEVELS,
   downsampleRgba2x,
   encodeNtfBlock,
   encodeSurface,
@@ -476,8 +549,10 @@ module.exports = {
   inspectDxtReference,
   inspectGttReference,
   normalizeFormatName,
+  normalizeQuality,
   readPng,
   repackDxt,
   repackGtt,
-  resolveTargetFormat
+  resolveTargetFormat,
+  validateFormatBounds
 };
