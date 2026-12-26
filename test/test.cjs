@@ -394,6 +394,7 @@ async function runAllTests() {
         'a8r8g8b8.dxt',
         'dxt1.dxt',
         'dxt3.dxt',
+        'dxt4.dxt',
         'x8r8g8b8.dxt'
       ];
 
@@ -525,6 +526,18 @@ async function runAllTests() {
       const badFormat = runBin(['Present.DXT', '--repack', 'pngs', '-o', 'out2', '--min-format', 'dxt2'], dir);
       assert.notStrictEqual(badFormat.status, 0);
       assert.match(badFormat.stderr, /Invalid format/i);
+
+      const badMinDxt4 = runBin(['Present.DXT', '--repack', 'pngs', '-o', 'out2', '--min-format', 'dxt4'], dir);
+      assert.notStrictEqual(badMinDxt4.status, 0);
+      assert.match(badMinDxt4.stderr, /Invalid format/i);
+
+      const badMaxDxt2 = runBin(['Present.DXT', '--repack', 'pngs', '-o', 'out2', '--max-format', 'dxt2'], dir);
+      assert.notStrictEqual(badMaxDxt2.status, 0);
+      assert.match(badMaxDxt2.stderr, /Invalid format/i);
+
+      const badMaxDxt4 = runBin(['Present.DXT', '--repack', 'pngs', '-o', 'out2', '--max-format', 'dxt4'], dir);
+      assert.notStrictEqual(badMaxDxt4.status, 0);
+      assert.match(badMaxDxt4.stderr, /Invalid format/i);
 
       const invertedBounds = runBin(
         ['Present.DXT', '--repack', 'pngs', '-o', 'out2', '--min-format', 'a8r8g8b8', '--max-format', 'dxt3'],
@@ -762,6 +775,109 @@ async function runAllTests() {
       assert.strictEqual(cjsCheck.status, 0, `CJS require failed:\n${cjsCheck.stderr}`);
 
       console.log('PASS: Dual CommonJS (require) and ES Module (import) exports verified');
+    }
+
+    // 24. DXT2 & DXT4 (premultiplied alpha) decode/repack and exclusion from --min-format / --max-format
+    {
+      const {
+        FORMAT_ORDER,
+        decodeDxt,
+        decodeGtt,
+        dxtToPngBuffer,
+        encodeNtfBlock,
+        inspectDxtReference,
+        inspectGttReference,
+        repackDxtToBuffer,
+        resolveTargetFormat
+      } = dxtToPng;
+
+      // dxt2 and dxt4 must NOT be part of FORMAT_ORDER or selectable via min/max bounds
+      assert.ok(!FORMAT_ORDER.includes('dxt2'), 'dxt2 must not be in FORMAT_ORDER');
+      assert.ok(!FORMAT_ORDER.includes('dxt4'), 'dxt4 must not be in FORMAT_ORDER');
+      assert.throws(() => resolveTargetFormat('dxt1', 'dxt2', null), /Invalid format/i);
+      assert.throws(() => resolveTargetFormat('dxt1', 'dxt4', null), /Invalid format/i);
+      assert.throws(() => resolveTargetFormat('a8r8g8b8', null, 'dxt2'), /Invalid format/i);
+      assert.throws(() => resolveTargetFormat('a8r8g8b8', null, 'dxt4'), /Invalid format/i);
+
+      // Bound resolution when original texture is dxt2 or dxt4
+      assert.strictEqual(resolveTargetFormat('dxt2', null, null), 'dxt2');
+      assert.strictEqual(resolveTargetFormat('dxt4', null, null), 'dxt4');
+      assert.strictEqual(resolveTargetFormat('dxt2', 'dxt3', 'dxt5'), 'dxt2');
+      assert.strictEqual(resolveTargetFormat('dxt4', 'dxt3', 'dxt5'), 'dxt4');
+      assert.strictEqual(resolveTargetFormat('dxt2', 'dxt5', null), 'dxt5');
+      assert.strictEqual(resolveTargetFormat('dxt2', null, 'dxt1'), 'dxt1');
+      assert.strictEqual(resolveTargetFormat('dxt4', 'a4r4g4b4', null), 'a4r4g4b4');
+      assert.strictEqual(resolveTargetFormat('dxt4', null, 'dxt3'), 'dxt3');
+
+      // Real test/dxt4.dxt fixture decode & un-premultiply verification
+      const dxt4Path = path.resolve(__dirname, 'dxt4.dxt');
+      const dxt4Buf = fs.readFileSync(dxt4Path);
+      const dxt4Decoded = await decodeDxt(dxt4Buf);
+      assert.strictEqual(dxt4Decoded.format, 'dxt4');
+      assert.strictEqual(dxt4Decoded.width, 16);
+      assert.strictEqual(dxt4Decoded.height, 16);
+      // Corner pixel (0,0) has alpha 0 -> un-premultiplied RGB must be 0,0,0,0
+      assert.deepStrictEqual([...dxt4Decoded.data.subarray(0, 4)], [0, 0, 0, 0]);
+      // Bright semi-transparent center pixel (8,8) must be un-premultiplied (much brighter than raw premul)
+      const centerIdx = (8 * 16 + 8) * 4;
+      assert.ok(dxt4Decoded.data[centerIdx + 3] > 100 && dxt4Decoded.data[centerIdx + 3] < 200, 'Expected semi-transparent center pixel');
+      assert.ok(dxt4Decoded.data[centerIdx] >= 240 && dxt4Decoded.data[centerIdx + 1] >= 240, 'Expected un-premultiplied bright RGB at center');
+
+      // Repack test/dxt4.dxt -> preserves dxt4 format and exact NTF v3 byte length
+      const dxt4Png = await dxtToPngBuffer(dxt4Buf);
+      const repackedDxt4 = await repackDxtToBuffer(dxt4Buf, dxt4Png.buffer);
+      assert.strictEqual(repackedDxt4.format, 'dxt4');
+      assert.strictEqual(repackedDxt4.buffer.length, dxt4Buf.length);
+      assert.strictEqual(inspectDxtReference(repackedDxt4.buffer).format, 'dxt4');
+
+      // Repack test/dxt4.dxt with --min-format dxt3 --max-format dxt5 -> still preserves dxt4
+      const repackedDxt4Bounded = await repackDxtToBuffer(dxt4Buf, dxt4Png.buffer, { minFormat: 'dxt3', maxFormat: 'dxt5' });
+      assert.strictEqual(repackedDxt4Bounded.format, 'dxt4');
+
+      // Synthetic DXT2 round-trip (premultiply on encode, un-premultiply on decode)
+      const w = 8;
+      const h = 8;
+      const rgba = Buffer.alloc(w * h * 4);
+      for (let i = 0; i < w * h; i++) {
+        rgba[i * 4] = 240;     // R
+        rgba[i * 4 + 1] = 120; // G
+        rgba[i * 4 + 2] = 60;  // B
+        rgba[i * 4 + 3] = 128; // A (~50%)
+      }
+      const dxt2Buf = encodeNtfBlock({
+        nameBytes: Buffer.from('test_dxt2.dxt', 'ascii'),
+        width: w,
+        height: h,
+        format: 'dxt2',
+        mipMap: 1,
+        rgba
+      });
+      assert.strictEqual(inspectDxtReference(dxt2Buf).format, 'dxt2');
+
+      const dxt2Decoded = await decodeDxt(dxt2Buf);
+      assert.strictEqual(dxt2Decoded.format, 'dxt2');
+      assert.strictEqual(dxt2Decoded.width, w);
+      assert.strictEqual(dxt2Decoded.height, h);
+      // After premultiply + DXT2 compress + un-premultiply, RGB should stay close to (240, 120, 60, 128)
+      assert.ok(Math.abs(dxt2Decoded.data[0] - 240) <= 25, `Expected R near 240, got ${dxt2Decoded.data[0]}`);
+      assert.ok(Math.abs(dxt2Decoded.data[1] - 120) <= 25, `Expected G near 120, got ${dxt2Decoded.data[1]}`);
+      assert.ok(Math.abs(dxt2Decoded.data[2] - 60) <= 25, `Expected B near 60, got ${dxt2Decoded.data[2]}`);
+      assert.ok(Math.abs(dxt2Decoded.data[3] - 128) <= 20, `Expected A near 128, got ${dxt2Decoded.data[3]}`);
+
+      // Repack DXT2 keeps DXT2 by default and under dxt3..dxt5 bounds
+      const dxt2Png = await dxtToPngBuffer(dxt2Buf);
+      const repackedDxt2 = await repackDxtToBuffer(dxt2Buf, dxt2Png.buffer, { minFormat: 'dxt3', maxFormat: 'dxt5' });
+      assert.strictEqual(repackedDxt2.format, 'dxt2');
+      assert.strictEqual(repackedDxt2.buffer.length, dxt2Buf.length);
+
+      // GTT container containing both DXT2 and DXT4 blocks
+      const syntheticGtt = Buffer.concat([dxt2Buf, dxt4Buf]);
+      const gttInfo = inspectGttReference(syntheticGtt);
+      assert.deepStrictEqual(gttInfo.blocks.map(b => b.format), ['dxt2', 'dxt4']);
+      const gttDecoded = await decodeGtt(syntheticGtt);
+      assert.deepStrictEqual(gttDecoded.map(b => b.format), ['dxt2', 'dxt4']);
+
+      console.log('PASS: DXT2 & DXT4 decode/repack and exclusion from --min-format/--max-format verified');
     }
   } finally {
     fs.rmSync(tmpBase, { recursive: true, force: true });

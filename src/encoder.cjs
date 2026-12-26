@@ -31,7 +31,9 @@ const FORMAT_ORDER = [
 
 const FORMAT_TO_D3D = {
   dxt1: 0x31545844, // 'DXT1'
+  dxt2: 0x32545844, // 'DXT2' (premultiplied alpha BC2, preserved only when original is DXT2)
   dxt3: 0x33545844, // 'DXT3'
+  dxt4: 0x34545844, // 'DXT4' (premultiplied alpha BC3, preserved only when original is DXT4)
   dxt5: 0x35545844, // 'DXT5'
   a8r8g8b8: 21,
   x8r8g8b8: 22,
@@ -41,7 +43,9 @@ const FORMAT_TO_D3D = {
 
 const D3D_TO_FORMAT = {
   0x31545844: 'dxt1',
+  0x32545844: 'dxt2',
   0x33545844: 'dxt3',
+  0x34545844: 'dxt4',
   0x35545844: 'dxt5',
   21: 'a8r8g8b8',
   22: 'x8r8g8b8',
@@ -49,8 +53,23 @@ const D3D_TO_FORMAT = {
   26: 'a4r4g4b4'
 };
 
+// Premultiplied-alpha formats are intentionally excluded from FORMAT_ORDER
+// (--min-format / --max-format), but map to their straight-alpha tier when comparing bounds.
+const SPECIAL_FORMAT_RANK = {
+  dxt2: FORMAT_ORDER.indexOf('dxt3'),
+  dxt4: FORMAT_ORDER.indexOf('dxt5')
+};
+
+function getFormatRank(format) {
+  const rank = FORMAT_ORDER.indexOf(format);
+  if (rank !== -1) return rank;
+  return Object.prototype.hasOwnProperty.call(SPECIAL_FORMAT_RANK, format)
+    ? SPECIAL_FORMAT_RANK[format]
+    : -1;
+}
+
 function isCompressedFormat(format) {
-  return format === 'dxt1' || format === 'dxt3' || format === 'dxt5';
+  return format === 'dxt1' || format === 'dxt2' || format === 'dxt3' || format === 'dxt4' || format === 'dxt5';
 }
 
 function normalizeQuality(quality) {
@@ -91,7 +110,7 @@ function validateFormatBounds(minFormat, maxFormat) {
 function resolveTargetFormat(originalFormat, minFormat, maxFormat) {
   const bounds = validateFormatBounds(minFormat, maxFormat);
   let target = originalFormat;
-  let targetRank = FORMAT_ORDER.indexOf(target);
+  let targetRank = getFormatRank(target);
 
   if (bounds.minFormat) {
     const minRank = FORMAT_ORDER.indexOf(bounds.minFormat);
@@ -153,6 +172,28 @@ function generateMipChain(rgba, width, height) {
   return levels;
 }
 
+function premultiplyAlpha(rgba) {
+  const out = Buffer.allocUnsafe(rgba.length);
+  for (let i = 0; i < rgba.length; i += 4) {
+    const a = rgba[i + 3];
+    if (a === 255) {
+      out[i] = rgba[i];
+      out[i + 1] = rgba[i + 1];
+      out[i + 2] = rgba[i + 2];
+    } else if (a === 0) {
+      out[i] = 0;
+      out[i + 1] = 0;
+      out[i + 2] = 0;
+    } else {
+      out[i] = Math.round((rgba[i] * a) / 255);
+      out[i + 1] = Math.round((rgba[i + 1] * a) / 255);
+      out[i + 2] = Math.round((rgba[i + 2] * a) / 255);
+    }
+    out[i + 3] = a;
+  }
+  return out;
+}
+
 function encodeSurface(rgba, width, height, format, quality = DEFAULT_QUALITY) {
   const qualityFlag = QUALITY_FLAGS[normalizeQuality(quality)];
 
@@ -160,8 +201,14 @@ function encodeSurface(rgba, width, height, format, quality = DEFAULT_QUALITY) {
     case 'dxt1':
       return Buffer.from(dxt.compress(rgba, width, height, dxt.flags.DXT1 | qualityFlag));
 
+    case 'dxt2':
+      return Buffer.from(dxt.compress(premultiplyAlpha(rgba), width, height, dxt.flags.DXT3 | qualityFlag));
+
     case 'dxt3':
       return Buffer.from(dxt.compress(rgba, width, height, dxt.flags.DXT3 | qualityFlag));
+
+    case 'dxt4':
+      return Buffer.from(dxt.compress(premultiplyAlpha(rgba), width, height, dxt.flags.DXT5 | qualityFlag));
 
     case 'dxt5':
       return Buffer.from(dxt.compress(rgba, width, height, dxt.flags.DXT5 | qualityFlag));

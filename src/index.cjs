@@ -41,11 +41,33 @@ async function toInputBuffer(input) {
 
 function isSupportedTypeData(typeData) {
   const fourCC = typeData.subarray(0, 4).toString('ascii');
-  if (fourCC === 'DXT1' || fourCC === 'DXT3' || fourCC === 'DXT5') {
+  if (
+    fourCC === 'DXT1' ||
+    fourCC === 'DXT2' ||
+    fourCC === 'DXT3' ||
+    fourCC === 'DXT4' ||
+    fourCC === 'DXT5'
+  ) {
     return true;
   }
   const d3dFormat = typeData.readUInt32LE(0);
   return d3dFormat === 21 || d3dFormat === 22 || d3dFormat === 25 || d3dFormat === 26;
+}
+
+function unpremultiplyAlpha(rgba) {
+  for (let i = 0; i < rgba.length; i += 4) {
+    const a = rgba[i + 3];
+    if (a === 0) {
+      rgba[i] = 0;
+      rgba[i + 1] = 0;
+      rgba[i + 2] = 0;
+    } else if (a < 255) {
+      rgba[i] = Math.min(255, Math.round((rgba[i] * 255) / a));
+      rgba[i + 1] = Math.min(255, Math.round((rgba[i + 1] * 255) / a));
+      rgba[i + 2] = Math.min(255, Math.round((rgba[i + 2] * 255) / a));
+    }
+  }
+  return rgba;
 }
 
 function decodeNtfBlock(buffer, ntfOffset, blockEndOffset) {
@@ -81,9 +103,15 @@ function decodeNtfBlock(buffer, ntfOffset, blockEndOffset) {
   if (typeData.toString().indexOf('DXT1') != -1) {
     crop = Buffer.from(dxt.decompress(crop, width, height, dxt.flags.DXT1));
     format = 'dxt1';
+  } else if (typeData.toString().indexOf('DXT2') != -1) {
+    crop = unpremultiplyAlpha(Buffer.from(dxt.decompress(crop, width, height, dxt.flags.DXT3)));
+    format = 'dxt2';
   } else if (typeData.toString().indexOf('DXT3') != -1) {
     crop = Buffer.from(dxt.decompress(crop, width, height, dxt.flags.DXT3));
     format = 'dxt3';
+  } else if (typeData.toString().indexOf('DXT4') != -1) {
+    crop = unpremultiplyAlpha(Buffer.from(dxt.decompress(crop, width, height, dxt.flags.DXT5)));
+    format = 'dxt4';
   } else if (typeData.toString().indexOf('DXT5') != -1) {
     crop = Buffer.from(dxt.decompress(crop, width, height, dxt.flags.DXT5));
     format = 'dxt5';
