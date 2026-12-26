@@ -879,6 +879,91 @@ async function runAllTests() {
 
       console.log('PASS: DXT2 & DXT4 decode/repack and exclusion from --min-format/--max-format verified');
     }
+
+    // 25. --from-file and @listfile input lists (comments, BOM, UTF-16LE, quotes, globs, stdin, repack, errors)
+    {
+      const dir = path.join(tmpBase, 'from-file-lists');
+      copyFixture(SAMPLE_DXT_1, path.join(dir, 'DirA', 'One.DXT'));
+      copyFixture(SAMPLE_DXT_2, path.join(dir, 'Dir With Space', 'Two.dxt'));
+      copyFixture(SAMPLE_DXT_1, path.join(dir, 'GlobDir', 'Three.dxt'));
+      copyFixture(SAMPLE_DXT_1, path.join(dir, 'Extra.dxt'));
+
+      // UTF-8 BOM + CRLF + comments + blank lines + quoted path with spaces + duplicate + glob
+      const utf8ListContent = [
+        '\uFEFF# Comment line',
+        '',
+        '  DirA/One.DXT  ',
+        '"Dir With Space/Two.dxt"',
+        'DirA/One.DXT',
+        './GlobDir/*.dxt',
+        '   # Another comment'
+      ].join('\r\n');
+      fs.writeFileSync(path.join(dir, 'list.txt'), utf8ListContent, 'utf8');
+
+      // 1) --from-file list.txt -o out_from_file
+      const resFromFile = runBin(['--from-file', 'list.txt', '-o', 'out_from_file'], dir);
+      assert.strictEqual(resFromFile.status, 0, resFromFile.stderr);
+      assertExactEntryName(path.join(dir, 'out_from_file', 'DirA'), 'one.png');
+      assertExactEntryName(path.join(dir, 'out_from_file', 'Dir With Space'), 'two.png');
+      assertExactEntryName(path.join(dir, 'out_from_file', 'GlobDir'), 'three.png');
+      assertValidPng(path.join(dir, 'out_from_file', 'Dir With Space', 'two.png'), 256, 256);
+
+      // 2) @list_utf16.txt with UTF-16LE BOM (PowerShell `>` default encoding) + combined positional + repeatable --from-file
+      const utf16Text = 'DirA/One.DXT\r\n';
+      const utf16Buf = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(utf16Text, 'utf16le')]);
+      fs.writeFileSync(path.join(dir, 'list_utf16.txt'), utf16Buf);
+      fs.writeFileSync(path.join(dir, 'list_extra.txt'), "'Dir With Space/Two.dxt'\n", 'utf8');
+
+      const resAtCombined = runBin(
+        ['@list_utf16.txt', 'Extra.dxt', '--from-file', 'list_extra.txt', '-o', 'out_at'],
+        dir
+      );
+      assert.strictEqual(resAtCombined.status, 0, resAtCombined.stderr);
+      assertExactEntryName(path.join(dir, 'out_at', 'DirA'), 'one.png');
+      assertExactEntryName(path.join(dir, 'out_at', 'Dir With Space'), 'two.png');
+      assertExactEntryName(path.join(dir, 'out_at'), 'extra.png');
+      assertValidPng(path.join(dir, 'out_at', 'extra.png'), 16, 16);
+
+      // 3) --from-file - (stdin)
+      const resStdin = spawnSync(
+        process.execPath,
+        [BIN_PATH, '--from-file', '-', '-o', 'out_stdin'],
+        { cwd: dir, encoding: 'utf8', input: '# from stdin\nDirA/One.DXT\nExtra.dxt\n' }
+      );
+      assert.strictEqual(resStdin.status, 0, resStdin.stderr);
+      assertExactEntryName(path.join(dir, 'out_stdin', 'DirA'), 'one.png');
+      assertExactEntryName(path.join(dir, 'out_stdin'), 'extra.png');
+
+      // 4) @list.txt with --repack
+      const resRepack = runBin(
+        ['@list.txt', '--repack', 'out_from_file', '-o', 'out_repacked'],
+        dir
+      );
+      assert.strictEqual(resRepack.status, 0, resRepack.stderr);
+      assertExactEntryName(path.join(dir, 'out_repacked', 'DirA'), 'one.dxt');
+      assertExactEntryName(path.join(dir, 'out_repacked', 'Dir With Space'), 'two.dxt');
+      assertExactEntryName(path.join(dir, 'out_repacked', 'GlobDir'), 'three.dxt');
+
+      // 5) Error cases: missing list file, directory as list file, empty/comments-only list file
+      const resMissingFlag = runBin(['--from-file', 'no_such_list.txt'], dir);
+      assert.notStrictEqual(resMissingFlag.status, 0);
+      assert.match(resMissingFlag.stderr, /File list not found/i);
+
+      const resMissingAt = runBin(['@no_such_list.txt'], dir);
+      assert.notStrictEqual(resMissingAt.status, 0);
+      assert.match(resMissingAt.stderr, /File list not found/i);
+
+      const resDirList = runBin(['--from-file', 'DirA'], dir);
+      assert.notStrictEqual(resDirList.status, 0);
+      assert.match(resDirList.stderr, /not a file/i);
+
+      fs.writeFileSync(path.join(dir, 'empty.txt'), '# only comments\n\n   \n', 'utf8');
+      const resEmpty = runBin(['@empty.txt'], dir);
+      assert.notStrictEqual(resEmpty.status, 0);
+      assert.match(resEmpty.stderr, /No input files or patterns found/i);
+
+      console.log('PASS: --from-file and @listfile (UTF-8/UTF-16LE, comments, quotes, globs, stdin, repack, errors) verified');
+    }
   } finally {
     fs.rmSync(tmpBase, { recursive: true, force: true });
   }

@@ -62,6 +62,19 @@ You can also convert both `.dxt` and `.gtt` in a single command:
 npx ko-dxt-to-png "./**/*.{dxt,gtt}" -o output
 ```
 
+### Reading Inputs from a Text File (`--from-file` / `@list`)
+
+To process a specific list of files or glob patterns from a `.txt` file (one entry per line; blank lines and `#` comments are ignored, UTF-8/UTF-16LE BOM and quoted paths are supported), use `--from-file <path>` or the shorthand `@<path>`:
+
+```sh
+npx ko-dxt-to-png --from-file list.txt -o output
+npx ko-dxt-to-png @list.txt -o output
+
+# Also works with --repack, multiple list files, or stdin ("-")
+npx ko-dxt-to-png @list.txt --repack output_4x -o output_dxt
+cat list.txt | npx ko-dxt-to-png --from-file - -o output
+```
+
 ## Repacking (PNG -> DXT / GTT)
 
 Use `--repack <png-path>` with the original `.dxt`/`.gtt` files as references to rebuild textures from edited or upscaled PNGs (for example after 4× upscaling `output` into `output_4x`). Outputs are always written as unencrypted NTF v3 (`NTF\x03`) with mipmaps and 16-bit fallback chains matching Knight Online's format; files without a matching PNG are skipped with a warning.
@@ -93,6 +106,7 @@ Format quality order (`--min-format` / `--max-format`): `dxt1` < `dxt3` < `dxt5`
 ## Options
 
 - `-o, --output <path>`: Output file, directory, or wildcard pattern (`test.png`, `output`, `output/**/*.test.png`, `output/*.png`).
+- `--from-file <path>`: Read input file paths or glob patterns from a text file (one per line; supports `-` for stdin and can be repeated; shorthand `@<path>` as a positional argument).
 - `--repack <pngPath>`: Repack reference `.dxt`/`.gtt` files using PNGs from a directory or single PNG file.
 - `--min-format <format>`: Minimum target texture format when repacking (`dxt1`, `dxt3`, `dxt5`, `a1r5g5b5`, `a4r4g4b4`, `x8r8g8b8`, `a8r8g8b8`).
 - `--max-format <format>`: Maximum target texture format when repacking (clamps higher/uncompressed formats down, e.g. `a8r8g8b8` -> `dxt5`).

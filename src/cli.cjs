@@ -28,6 +28,8 @@ const EXAMPLES_TEXT = [
   '  npx ko-dxt-to-png "./**/*.dxt" -o "output/*.png"',
   '  npx ko-dxt-to-png "./**/*.dxt" -o output -I',
   '  npx ko-dxt-to-png "./dtex/**/*.gtt" -o hd',
+  '  npx ko-dxt-to-png --from-file list.txt -o output',
+  '  npx ko-dxt-to-png @list.txt -o output',
   '  npx ko-dxt-to-png "./**/*.{dxt,gtt}" --repack output_4x -o output_dxt',
   '  npx ko-dxt-to-png "./**/*.{dxt,gtt}" --repack output_4x -o output_dxt --min-format dxt3 --max-format dxt5 --quality fast --thread 4'
 ].join('\n');
@@ -331,6 +333,86 @@ function expandGlob(pattern, cwd) {
   matched.sort((a, b) => a.sortKey.localeCompare(b.sortKey));
 
   return matched.map(({ filePath, baseDir }) => ({ filePath, baseDir }));
+}
+
+function decodeTextBuffer(buffer) {
+  if (buffer.length >= 2 && buffer[0] === 0xff && buffer[1] === 0xfe) {
+    return buffer.subarray(2).toString('utf16le');
+  }
+  if (buffer.length >= 3 && buffer[0] === 0xef && buffer[1] === 0xbb && buffer[2] === 0xbf) {
+    return buffer.subarray(3).toString('utf8');
+  }
+  return buffer.toString('utf8');
+}
+
+function parseListFileContent(content) {
+  const cleaned = content.charCodeAt(0) === 0xfeff ? content.slice(1) : content;
+  const patterns = [];
+
+  for (const rawLine of cleaned.split(/\r?\n/)) {
+    let line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+
+    if (
+      line.length >= 2 &&
+      ((line.startsWith('"') && line.endsWith('"')) || (line.startsWith("'") && line.endsWith("'")))
+    ) {
+      line = line.slice(1, -1).trim();
+      if (!line) continue;
+    }
+
+    patterns.push(line);
+  }
+
+  return patterns;
+}
+
+function readPatternsFromListFile(listPath, cwd) {
+  if (listPath === '-') {
+    return parseListFileContent(decodeTextBuffer(fs.readFileSync(0)));
+  }
+
+  const resolved = path.resolve(cwd, listPath);
+  let stat;
+  try {
+    stat = fs.statSync(resolved);
+  } catch (e) {
+    throw new Error(`File list not found: ${listPath}`);
+  }
+
+  if (!stat.isFile()) {
+    throw new Error(`File list path is not a file: ${listPath}`);
+  }
+
+  return parseListFileContent(decodeTextBuffer(fs.readFileSync(resolved)));
+}
+
+function expandInputArguments(positionalArgs, fromFiles, cwd) {
+  const patterns = [];
+  const errors = [];
+
+  for (const arg of positionalArgs || []) {
+    if (arg.startsWith('@') && arg.length > 1) {
+      const listPath = arg.slice(1);
+      try {
+        patterns.push(...readPatternsFromListFile(listPath, cwd));
+      } catch (err) {
+        errors.push(err.message);
+      }
+    } else {
+      patterns.push(arg);
+    }
+  }
+
+  for (const listPath of fromFiles || []) {
+    try {
+      patterns.push(...readPatternsFromListFile(listPath, cwd));
+    } catch (err) {
+      errors.push(err.message);
+    }
+  }
+
+  return { patterns, errors };
 }
 
 function resolveInputs(patterns, cwd) {
@@ -837,8 +919,14 @@ async function runCli(argv = process.argv, cwd = process.cwd()) {
   program
     .name('ko-dxt-to-png')
     .description('Knight Online texture (.dxt, .gtt) to PNG converter and repacker')
-    .argument('[files...]', 'input .dxt/.gtt file(s) or glob pattern(s)')
+    .argument('[files...]', 'input .dxt/.gtt file(s), glob pattern(s), or @listfile')
     .option('-o, --output <path>', 'output file, directory, or wildcard pattern (e.g. test.png, output, output/**/*.test.png, output/*.png)')
+    .option(
+      '--from-file <path>',
+      'read input file paths or glob patterns from a text file (one per line, "-" for stdin; repeatable)',
+      (value, previous) => previous.concat([value]),
+      []
+    )
     .option('--repack <pngPath>', 'repack reference .dxt/.gtt files using PNGs from a directory or single PNG file')
     .option('--min-format <format>', `minimum target texture format when repacking (${FORMAT_ORDER.join(', ')})`)
     .option('--max-format <format>', `maximum target texture format when repacking (${FORMAT_ORDER.join(', ')})`)
@@ -852,9 +940,10 @@ async function runCli(argv = process.argv, cwd = process.cwd()) {
   program.parse(argv);
 
   const options = program.opts();
-  const inputPatterns = program.args;
+  const positionalArgs = program.args;
+  const fromFiles = options.fromFile || [];
 
-  if (!inputPatterns.length) {
+  if (!positionalArgs.length && !fromFiles.length) {
     console.error('Error: Please specify which file(s) or glob pattern(s) you want to convert.\n');
     console.error(EXAMPLES_TEXT);
     console.error('\nRun "npx ko-dxt-to-png --help" for more information.');
@@ -875,6 +964,22 @@ async function runCli(argv = process.argv, cwd = process.cwd()) {
 
   if ((options.minFormat || options.maxFormat) && !options.repack) {
     console.error('Error: --min-format and --max-format can only be used together with --repack.');
+    process.exitCode = 1;
+    return;
+  }
+
+  const { patterns: inputPatterns, errors: listErrors } = expandInputArguments(positionalArgs, fromFiles, cwd);
+
+  if (listErrors.length > 0) {
+    for (const err of listErrors) {
+      console.error('Error: ' + err);
+    }
+    process.exitCode = 1;
+    return;
+  }
+
+  if (inputPatterns.length === 0) {
+    console.error('Error: No input files or patterns found in file list(s).');
     process.exitCode = 1;
     return;
   }
@@ -1009,11 +1114,15 @@ module.exports = {
   DEFAULT_THREADS,
   EXAMPLES_TEXT,
   classifyOutput,
+  decodeTextBuffer,
   expandGlob,
+  expandInputArguments,
   formatPngExtension,
   globToRegExp,
   isGttFile,
+  parseListFileContent,
   parseThreadCount,
+  readPatternsFromListFile,
   resolveInputs,
   resolveOutputPath,
   resolveRepackOutputPath,
